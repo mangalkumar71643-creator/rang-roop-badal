@@ -19,119 +19,190 @@ import { usePlayer } from '@/context/PlayerContext';
 
 const { width: SW, height: SH } = Dimensions.get('window');
 
-// ─── Arena ────────────────────────────────────────────────────────────────────
+// ─── Arena ─────────────────────────────────────────────────────────────────
 const ARENA_W = 4000;
 const ARENA_H = 4000;
-const START_X = ARENA_W / 2;
-const START_Y = ARENA_H / 2;
+const START_X  = ARENA_W / 2;
+const START_Y  = ARENA_H / 2;
 
-// ─── Snake ────────────────────────────────────────────────────────────────────
-const HEAD_RADIUS = 15;
-const BODY_RADIUS = 10;
-const SEGMENT_GAP = 18;   // target px between body segment centers
-const NUM_SEGMENTS = 8;   // head + 7 body segments
+// ─── Snake ─────────────────────────────────────────────────────────────────
+const HEAD_R       = 15;
+const BODY_R       = 11;
+const SEG_GAP      = 22;   // target px between body segment centres
+const NUM_SEGMENTS = 14;   // head + 13 body
+const TRAIL_SEGS   = 7;    // how many segments show boost trail
 
-// ─── Speed ────────────────────────────────────────────────────────────────────
-const NORMAL_SPEED = 4;
-const BOOST_SPEED = 12;
-const SPEED_LERP = 0.15;  // smooth acceleration coefficient
+// ─── Speed ─────────────────────────────────────────────────────────────────
+const NORMAL_SPEED = 3.8;
+const BOOST_SPEED  = 11.4; // exactly 3×
+const SPEED_LERP   = 0.12;
 
-// ─── Camera ───────────────────────────────────────────────────────────────────
-const CAM_LERP = 0.09;    // smoothing (lower = more cinematic lag)
-const CAM_AHEAD = 55;     // px ahead of head the camera looks
+// ─── Steering ──────────────────────────────────────────────────────────────
+// Max radians the snake's heading changes per game tick.
+// High enough to feel responsive, low enough for visible curves.
+const MAX_TURN_RATE = 0.22;
 
-// ─── Tick ─────────────────────────────────────────────────────────────────────
-const TICK_MS = 16;
+// ─── Camera ────────────────────────────────────────────────────────────────
+const CAM_LERP  = 0.10;  // lower = smoother lag
+const CAM_AHEAD = 72;    // px ahead of head the camera targets
 
-type Direction = 'up' | 'down' | 'left' | 'right';
-type GameStatus = 'countdown' | 'playing' | 'paused' | 'dead';
-interface Vec2 { x: number; y: number }
+// ─── Arena decoration ──────────────────────────────────────────────────────
+const GRID_SPACING = 100; // dot grid spacing (px)
+
+const TICK_MS = 16; // ~60 fps
+
+// ──────────────────────────────────────────────────────────────────────────
+interface Vec2       { x: number; y: number }
+type   GameStatus  = 'countdown' | 'playing' | 'paused' | 'dead';
 
 interface Engine {
-  status: GameStatus;
-  direction: Direction;
-  path: Vec2[];       // path[0] = head, path[n] = n ticks ago
-  speed: number;
-  camX: number;
-  camY: number;
-  distance: number;
-  isBoost: boolean;
+  status:      GameStatus;
+  angle:       number; // current heading in radians (0=right, -π/2=up)
+  targetAngle: number; // where we're turning toward
+  path:        Vec2[]; // path[0] = head tip
+  speed:       number;
+  camX:        number;
+  camY:        number;
+  distance:    number;
+  isBoost:     boolean;
 }
 
-function opposite(d: Direction): Direction {
-  if (d === 'up') return 'down';
-  if (d === 'down') return 'up';
-  if (d === 'left') return 'right';
-  return 'left';
+// ─── Angle helpers ─────────────────────────────────────────────────────────
+
+/** Shortest signed difference between two angles, clamped to [-π, π]. */
+function angleDiff(from: number, to: number): number {
+  let d = to - from;
+  while (d >  Math.PI) d -= 2 * Math.PI;
+  while (d < -Math.PI) d += 2 * Math.PI;
+  return d;
 }
 
-// Build the snake's historical path so it appears fully formed from frame 1.
-// Snake starts at center moving 'up', so older positions are below.
+/** Snap a swipe vector to the nearest 90° heading in radians. */
+function swipeToAngle(dx: number, dy: number): number {
+  const raw = Math.atan2(dy, dx);
+  return Math.round(raw / (Math.PI / 2)) * (Math.PI / 2);
+}
+
+/** True when the requested heading is a near-180° reversal of current. */
+function isReversal(current: number, requested: number): boolean {
+  return Math.abs(angleDiff(current, requested)) > Math.PI * 0.75;
+}
+
+// ─── Initial state ─────────────────────────────────────────────────────────
+
 function buildInitialPath(): Vec2[] {
-  const totalPoints = NUM_SEGMENTS * Math.ceil(SEGMENT_GAP / NORMAL_SPEED) + 60;
-  const path: Vec2[] = [];
-  for (let i = 0; i < totalPoints; i++) {
-    path.push({ x: START_X, y: START_Y + i * NORMAL_SPEED });
-  }
-  return path;
+  const count = (NUM_SEGMENTS + 4) * Math.ceil(SEG_GAP / NORMAL_SPEED) + 80;
+  // Snake starts moving up (angle = -π/2), so older positions are below start.
+  return Array.from({ length: count }, (_, i) => ({
+    x: START_X,
+    y: START_Y + i * NORMAL_SPEED,
+  }));
 }
 
 function freshEngine(): Engine {
+  const init = -Math.PI / 2; // pointing up
   return {
-    status: 'countdown',
-    direction: 'up',
-    path: buildInitialPath(),
-    speed: NORMAL_SPEED,
-    camX: START_X,
-    camY: START_Y - CAM_AHEAD,
-    distance: 0,
-    isBoost: false,
+    status:      'countdown',
+    angle:       init,
+    targetAngle: init,
+    path:        buildInitialPath(),
+    speed:       NORMAL_SPEED,
+    camX:        START_X,
+    camY:        START_Y - CAM_AHEAD,
+    distance:    0,
+    isBoost:     false,
   };
 }
 
+// ─── Static arena decorations (computed once at module load) ───────────────
+
+interface LightPool { x: number; y: number; r: number; color: string; opacity: number }
+interface ZoneRing  { x: number; y: number; r: number }
+
+const LIGHT_POOLS: LightPool[] = (() => {
+  const colors = ['#5E5CE6', '#00D4FF', '#34C759', '#FF375F', '#FFD700', '#BF5AF2'];
+  const pts: [number, number][] = [
+    [500, 500], [1400, 350], [2000, 700], [2800, 300], [3500, 600],
+    [700, 1300], [1600, 1100], [2500, 900], [3400, 1300],
+    [350, 2000], [1200, 2500], [2000, 2000], [3000, 2300], [3600, 1800],
+    [550, 2900], [1800, 3100], [2600, 2800], [3400, 3100],
+    [400, 3500], [1500, 3700], [2200, 3400], [3100, 3600], [3600, 3300],
+  ];
+  return pts.map(([x, y], i) => ({
+    x, y,
+    r: 200 + (i % 5) * 60,
+    color:   colors[i % colors.length],
+    opacity: 0.035 + (i % 4) * 0.015,
+  }));
+})();
+
+const ZONE_RINGS: ZoneRing[] = [
+  { x: 1000, y: 1000, r: 280 },
+  { x: 3000, y: 1000, r: 240 },
+  { x: 2000, y: 2000, r: 380 },
+  { x: 1000, y: 3000, r: 260 },
+  { x: 3000, y: 3000, r: 300 },
+  { x: 500,  y: 2000, r: 180 },
+  { x: 3500, y: 2000, r: 200 },
+  { x: 2000, y: 500,  r: 220 },
+  { x: 2000, y: 3500, r: 220 },
+];
+
+// ──────────────────────────────────────────────────────────────────────────
 export default function SnakeShiftScreen() {
-  const insets = useSafeAreaInsets();
+  const insets   = useSafeAreaInsets();
   const { playerData } = usePlayer();
-  const character = CHARACTERS.find((c) => c.id === playerData.selectedCharacter) ?? CHARACTERS[0];
+  const character  = CHARACTERS.find((c) => c.id === playerData.selectedCharacter) ?? CHARACTERS[0];
   const snakeColor = GAME_COLORS[character.defaultColor];
 
-  const [tick, setTick] = useState(0);
+  const [tick,      setTick]      = useState(0);
   const [countdown, setCountdown] = useState(3);
-  const [isPaused, setIsPaused] = useState(false);
+  const [isPaused,  setIsPaused]  = useState(false);
 
-  const engRef = useRef<Engine>(freshEngine());
-  const gameLoopRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const countdownRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const engRef          = useRef<Engine>(freshEngine());
+  const gameLoopRef     = useRef<ReturnType<typeof setInterval> | null>(null);
+  const countdownRef    = useRef<ReturnType<typeof setInterval> | null>(null);
+  const isPressingRef   = useRef(false);
+  const swipingRef      = useRef(false);
+  const holdTimerRef    = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const forceRender = useCallback(() => setTick((t) => t + 1), []);
 
-  // ─── Stop loop ───────────────────────────────────────────────────────────────
+  // ─── Loop control ────────────────────────────────────────────────────────
   const stopLoop = useCallback(() => {
-    if (gameLoopRef.current) { clearInterval(gameLoopRef.current); gameLoopRef.current = null; }
+    if (gameLoopRef.current) {
+      clearInterval(gameLoopRef.current);
+      gameLoopRef.current = null;
+    }
   }, []);
 
-  // ─── Game tick ───────────────────────────────────────────────────────────────
+  // ─── Core game tick ──────────────────────────────────────────────────────
   const gameTick = useCallback(() => {
     const eng = engRef.current;
     if (eng.status !== 'playing') return;
 
-    // Smooth speed transition
+    // 1. Smooth speed transition
     const targetSpeed = eng.isBoost ? BOOST_SPEED : NORMAL_SPEED;
     eng.speed += (targetSpeed - eng.speed) * SPEED_LERP;
 
-    // Move head one step in current direction
+    // 2. Smooth angle turn (creates soft curves)
+    const diff = angleDiff(eng.angle, eng.targetAngle);
+    const turn = Math.min(Math.abs(diff), MAX_TURN_RATE) * Math.sign(diff);
+    eng.angle += turn;
+
+    // 3. Advance head position
     const head = eng.path[0];
-    const dx = eng.direction === 'right' ? 1 : eng.direction === 'left' ? -1 : 0;
-    const dy = eng.direction === 'down' ? 1 : eng.direction === 'up' ? -1 : 0;
+    const cosA = Math.cos(eng.angle);
+    const sinA = Math.sin(eng.angle);
     const newHead: Vec2 = {
-      x: head.x + dx * eng.speed,
-      y: head.y + dy * eng.speed,
+      x: head.x + cosA * eng.speed,
+      y: head.y + sinA * eng.speed,
     };
 
-    // Wall collision → death
+    // 4. Wall collision
     if (
-      newHead.x < HEAD_RADIUS || newHead.x > ARENA_W - HEAD_RADIUS ||
-      newHead.y < HEAD_RADIUS || newHead.y > ARENA_H - HEAD_RADIUS
+      newHead.x < HEAD_R          || newHead.x > ARENA_W - HEAD_R ||
+      newHead.y < HEAD_R          || newHead.y > ARENA_H - HEAD_R
     ) {
       eng.status = 'dead';
       stopLoop();
@@ -139,54 +210,48 @@ export default function SnakeShiftScreen() {
       return;
     }
 
-    // Prepend new head to path, trim to required length
+    // 5. Prepend head to path, trim old tail
     eng.path.unshift(newHead);
-    const segStep = Math.max(1, Math.round(SEGMENT_GAP / eng.speed));
-    const needed = (NUM_SEGMENTS + 2) * segStep + 20;
+    const segStep = Math.max(1, Math.round(SEG_GAP / eng.speed));
+    const needed  = (NUM_SEGMENTS + 4) * segStep + 30;
     if (eng.path.length > needed) eng.path.length = needed;
 
-    // Camera: smooth follow with lead offset + slight upward bias for cinematic feel
-    const camTargetX = newHead.x + dx * CAM_AHEAD;
-    const camTargetY = newHead.y + dy * CAM_AHEAD;
+    // 6. Camera — smooth follow with look-ahead in movement direction
+    const camTargetX = newHead.x + cosA * CAM_AHEAD;
+    const camTargetY = newHead.y + sinA * CAM_AHEAD;
     eng.camX += (camTargetX - eng.camX) * CAM_LERP;
     eng.camY += (camTargetY - eng.camY) * CAM_LERP;
 
     eng.distance += eng.speed / 60;
-
     forceRender();
   }, [stopLoop, forceRender]);
 
-  // ─── Start game loop ─────────────────────────────────────────────────────────
   const startGame = useCallback(() => {
     engRef.current.status = 'playing';
-    gameLoopRef.current = setInterval(gameTick, TICK_MS);
+    gameLoopRef.current   = setInterval(gameTick, TICK_MS);
   }, [gameTick]);
 
-  // ─── Change direction (no 180° reversal) ─────────────────────────────────────
-  const changeDirection = useCallback((newDir: Direction) => {
+  // ─── Steer snake (instant, no reversal) ──────────────────────────────────
+  const steer = useCallback((newAngle: number) => {
     const eng = engRef.current;
     if (eng.status !== 'playing') return;
-    if (newDir === opposite(eng.direction)) return;
-    eng.direction = newDir;
+    if (isReversal(eng.angle, newAngle)) return;
+    eng.targetAngle = newAngle;
     if (Platform.OS !== 'web') Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
   }, []);
 
-  // ─── Gesture tracking ────────────────────────────────────────────────────────
-  const isPressingRef = useRef(false);
-  const swipingRef = useRef(false);
-  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
+  // ─── Pan responder ───────────────────────────────────────────────────────
   const panResponder = useMemo(
     () =>
       PanResponder.create({
         onStartShouldSetPanResponder: () => engRef.current.status === 'playing',
-        onMoveShouldSetPanResponder: () => engRef.current.status === 'playing',
+        onMoveShouldSetPanResponder:  () => engRef.current.status === 'playing',
 
-        onPanResponderGrant: (_, gs) => {
+        onPanResponderGrant: () => {
           isPressingRef.current = true;
-          swipingRef.current = false;
-          // Activate boost after 200ms of no significant swipe movement
+          swipingRef.current    = false;
           if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+          // Boost activates after 200 ms of stillness
           holdTimerRef.current = setTimeout(() => {
             if (!swipingRef.current && isPressingRef.current) {
               engRef.current.isBoost = true;
@@ -196,39 +261,41 @@ export default function SnakeShiftScreen() {
         },
 
         onPanResponderMove: (_, gs) => {
-          if (!swipingRef.current && (Math.abs(gs.dx) > 10 || Math.abs(gs.dy) > 10)) {
+          // Trigger turn as soon as the finger moves beyond threshold —
+          // never wait for release, so steering feels instant.
+          if (!swipingRef.current && (Math.abs(gs.dx) > 8 || Math.abs(gs.dy) > 8)) {
             swipingRef.current = true;
-            if (holdTimerRef.current) { clearTimeout(holdTimerRef.current); holdTimerRef.current = null; }
+            if (holdTimerRef.current) {
+              clearTimeout(holdTimerRef.current);
+              holdTimerRef.current = null;
+            }
             engRef.current.isBoost = false;
+            steer(swipeToAngle(gs.dx, gs.dy));
           }
         },
 
-        onPanResponderRelease: (_, gs) => {
+        onPanResponderRelease: () => {
           isPressingRef.current = false;
           engRef.current.isBoost = false;
-          if (holdTimerRef.current) { clearTimeout(holdTimerRef.current); holdTimerRef.current = null; }
-
-          if (swipingRef.current) {
-            const adx = Math.abs(gs.dx);
-            const ady = Math.abs(gs.dy);
-            if (adx > ady) {
-              changeDirection(gs.dx > 0 ? 'right' : 'left');
-            } else {
-              changeDirection(gs.dy > 0 ? 'down' : 'up');
-            }
+          if (holdTimerRef.current) {
+            clearTimeout(holdTimerRef.current);
+            holdTimerRef.current = null;
           }
         },
 
         onPanResponderTerminate: () => {
           isPressingRef.current = false;
           engRef.current.isBoost = false;
-          if (holdTimerRef.current) { clearTimeout(holdTimerRef.current); holdTimerRef.current = null; }
+          if (holdTimerRef.current) {
+            clearTimeout(holdTimerRef.current);
+            holdTimerRef.current = null;
+          }
         },
       }),
-    [changeDirection, forceRender],
+    [steer, forceRender],
   );
 
-  // ─── Countdown on mount ──────────────────────────────────────────────────────
+  // ─── Countdown on mount ──────────────────────────────────────────────────
   useEffect(() => {
     let count = 3;
     setCountdown(count);
@@ -242,7 +309,6 @@ export default function SnakeShiftScreen() {
         setCountdown(count);
       }
     }, 1000);
-
     return () => {
       if (countdownRef.current) clearInterval(countdownRef.current);
       stopLoop();
@@ -250,7 +316,7 @@ export default function SnakeShiftScreen() {
     };
   }, []);
 
-  // ─── Pause / resume ──────────────────────────────────────────────────────────
+  // ─── Pause / resume ──────────────────────────────────────────────────────
   const togglePause = useCallback(() => {
     const eng = engRef.current;
     if (eng.status === 'playing') {
@@ -264,13 +330,12 @@ export default function SnakeShiftScreen() {
     }
   }, [gameTick, stopLoop]);
 
-  // ─── Restart ─────────────────────────────────────────────────────────────────
+  // ─── Restart ─────────────────────────────────────────────────────────────
   const restart = useCallback(() => {
     stopLoop();
     if (countdownRef.current) { clearInterval(countdownRef.current); countdownRef.current = null; }
     engRef.current = freshEngine();
     setIsPaused(false);
-
     let count = 3;
     setCountdown(count);
     countdownRef.current = setInterval(() => {
@@ -290,35 +355,59 @@ export default function SnakeShiftScreen() {
     router.replace('/menu');
   }, [stopLoop]);
 
-  // ─── Render ──────────────────────────────────────────────────────────────────
-  const eng = engRef.current;
-
-  // Camera transform: shift arena so camX/camY maps to screen center
+  // ─── Render ──────────────────────────────────────────────────────────────
+  const eng        = engRef.current;
   const translateX = SW / 2 - eng.camX;
   const translateY = SH / 2 - eng.camY;
+  const isBoost    = eng.isBoost;
+  const headGlow   = isBoost ? '#FFD700' : snakeColor;
+  const distanceM  = Math.floor(eng.distance);
 
-  // Compute body segment positions from path using dynamic step
-  const segStep = Math.max(1, Math.round(SEGMENT_GAP / Math.max(eng.speed, NORMAL_SPEED)));
+  // Viewport bounds for efficient culling of decorations
+  const vLeft   = eng.camX - SW / 2 - GRID_SPACING * 2;
+  const vTop    = eng.camY - SH / 2 - GRID_SPACING * 2;
+  const vRight  = eng.camX + SW / 2 + GRID_SPACING * 2;
+  const vBottom = eng.camY + SH / 2 + GRID_SPACING * 2;
+
+  // Body segment positions sampled from path
+  const segStep  = Math.max(1, Math.round(SEG_GAP / Math.max(eng.speed, NORMAL_SPEED)));
   const segments: Vec2[] = [];
   for (let i = 0; i < NUM_SEGMENTS; i++) {
-    const pathIdx = i === 0 ? 0 : i * segStep;
-    const pos = eng.path[Math.min(pathIdx, eng.path.length - 1)];
+    const idx = i === 0 ? 0 : i * segStep;
+    const pos = eng.path[Math.min(idx, eng.path.length - 1)];
     if (pos) segments.push(pos);
   }
 
-  const isBoost = eng.isBoost;
-  const headGlowColor = isBoost ? '#FFD700' : snakeColor;
-  const distanceM = Math.floor(eng.distance);
+  // Viewport-culled dot grid (only render visible dots — ~50-70 per frame)
+  const gStartX = Math.max(0, Math.floor(vLeft  / GRID_SPACING)) * GRID_SPACING;
+  const gStartY = Math.max(0, Math.floor(vTop   / GRID_SPACING)) * GRID_SPACING;
+  const gridDots: Vec2[] = [];
+  for (let gx = gStartX; gx <= Math.min(ARENA_W, vRight);  gx += GRID_SPACING) {
+    for (let gy = gStartY; gy <= Math.min(ARENA_H, vBottom); gy += GRID_SPACING) {
+      gridDots.push({ x: gx, y: gy });
+    }
+  }
+
+  // Viewport-culled light pools and zone rings
+  const visiblePools = LIGHT_POOLS.filter(
+    (p) => p.x + p.r > vLeft && p.x - p.r < vRight && p.y + p.r > vTop && p.y - p.r < vBottom,
+  );
+  const visibleRings = ZONE_RINGS.filter(
+    (r) => r.x + r.r > vLeft && r.x - r.r < vRight && r.y + r.r > vTop && r.y - r.r < vBottom,
+  );
 
   return (
     <View style={styles.root}>
-      {/* Full-screen dark space background */}
+      {/* Deep space background */}
       <LinearGradient
-        colors={['#050512', '#07071A', '#050512']}
+        colors={['#050512', '#06061A', '#050512']}
         style={StyleSheet.absoluteFill}
       />
 
-      {/* Gesture capture layer (behind arena so it intercepts all touches) */}
+      {/* Boost screen-edge vignette */}
+      {isBoost && <View style={styles.boostVignette} pointerEvents="none" />}
+
+      {/* Full-screen gesture capture (behind arena) */}
       <View style={StyleSheet.absoluteFill} {...panResponder.panHandlers} />
 
       {/* ── Arena ── */}
@@ -326,98 +415,159 @@ export default function SnakeShiftScreen() {
         pointerEvents="none"
         style={[styles.arena, { transform: [{ translateX }, { translateY }] }]}
       >
-        {/* Soft arena border */}
-        <View style={styles.arenaBorder} />
+        {/* ── Ambient light pools ── */}
+        {visiblePools.map((pool, i) => (
+          <View
+            key={`lp${i}`}
+            style={{
+              position: 'absolute',
+              left:         pool.x - pool.r,
+              top:          pool.y - pool.r,
+              width:        pool.r * 2,
+              height:       pool.r * 2,
+              borderRadius: pool.r,
+              backgroundColor: pool.color,
+              opacity:      pool.opacity,
+            }}
+          />
+        ))}
 
-        {/* Corner accent marks */}
-        <View style={[styles.cornerMark, { top: 12, left: 12 }]} />
-        <View style={[styles.cornerMark, { top: 12, right: 12 }]} />
-        <View style={[styles.cornerMark, { bottom: 12, left: 12 }]} />
-        <View style={[styles.cornerMark, { bottom: 12, right: 12 }]} />
+        {/* ── Zone rings (ground landmarks) ── */}
+        {visibleRings.map((ring, i) => (
+          <View
+            key={`zr${i}`}
+            style={{
+              position: 'absolute',
+              left:         ring.x - ring.r,
+              top:          ring.y - ring.r,
+              width:        ring.r * 2,
+              height:       ring.r * 2,
+              borderRadius: ring.r,
+              borderWidth:  1,
+              borderColor:  'rgba(94,92,230,0.09)',
+              backgroundColor: 'transparent',
+            }}
+          />
+        ))}
 
-        {/* ── Body segments (rendered tail-first so head draws last / on top) ── */}
-        {segments.slice(1).map((seg, ri) => {
-          // ri=0 → body1 (just behind head), ri=N-2 → tail
-          const alpha = 0.85 - (ri / (NUM_SEGMENTS - 1)) * 0.55;
-          const r = BODY_RADIUS * (1 - (ri / NUM_SEGMENTS) * 0.28);
-          return (
-            <View
-              key={`b${ri}`}
-              style={[
-                styles.segment,
-                {
-                  left: seg.x - r,
-                  top: seg.y - r,
-                  width: r * 2,
-                  height: r * 2,
-                  borderRadius: r,
-                  backgroundColor: snakeColor,
-                  opacity: isBoost ? alpha * 0.65 : alpha,
-                },
-              ]}
-            />
-          );
-        })}
+        {/* ── Dot grid ── */}
+        {gridDots.map((dot, i) => (
+          <View
+            key={`g${i}`}
+            style={{
+              position: 'absolute',
+              left:         dot.x - 1,
+              top:          dot.y - 1,
+              width:        2,
+              height:       2,
+              borderRadius: 1,
+              backgroundColor: 'rgba(94,92,230,0.16)',
+            }}
+          />
+        ))}
 
-        {/* ── Boost trail (golden afterglow behind first body segments) ── */}
+        {/* ── Arena border — outer glow ── */}
+        <View style={styles.arenaBorderOuter} />
+        {/* ── Arena border — crisp inner line ── */}
+        <View style={styles.arenaBorderInner} />
+
+        {/* ── Corner accent marks ── */}
+        <View style={[styles.corner, { top: 20, left: 20 }]} />
+        <View style={[styles.corner, { top: 20, right: 20 }]} />
+        <View style={[styles.corner, { bottom: 20, left: 20 }]} />
+        <View style={[styles.corner, { bottom: 20, right: 20 }]} />
+
+        {/* ── Boost trail (rendered below body so body draws on top) ── */}
         {isBoost &&
-          segments.slice(1, 5).map((seg, i) => {
-            const r = BODY_RADIUS * (1.6 - i * 0.25);
+          Array.from({ length: TRAIL_SEGS }, (_, i) => {
+            const seg = segments[i + 1];
+            if (!seg) return null;
+            const r = BODY_R * (2.2 - i * 0.22);
             return (
               <View
                 key={`tr${i}`}
-                style={[
-                  styles.segment,
-                  {
-                    left: seg.x - r,
-                    top: seg.y - r,
-                    width: r * 2,
-                    height: r * 2,
-                    borderRadius: r,
-                    backgroundColor: '#FFD700',
-                    opacity: 0.18 - i * 0.03,
-                  },
-                ]}
+                style={{
+                  position: 'absolute',
+                  left:         seg.x - r,
+                  top:          seg.y - r,
+                  width:        r * 2,
+                  height:       r * 2,
+                  borderRadius: r,
+                  backgroundColor: '#FFD700',
+                  opacity:      Math.max(0, 0.22 - i * 0.028),
+                }}
               />
             );
           })}
 
+        {/* ── Body segments — rendered tail-first so head is on top ── */}
+        {Array.from({ length: NUM_SEGMENTS - 1 }, (_, i) => {
+          // i=0 → tail (segIdx = N-1), i=N-2 → body1 nearest head (segIdx = 1)
+          const segIdx = NUM_SEGMENTS - 1 - i;
+          const seg    = segments[segIdx];
+          if (!seg) return null;
+          // progress: 0 = near head (segIdx=1), 1 = tail (segIdx=N-1)
+          const t       = (segIdx - 1) / (NUM_SEGMENTS - 2);
+          const alpha   = 0.92 - t * 0.60;
+          const r       = BODY_R * (1.0 - t * 0.30);
+          return (
+            <View
+              key={`b${segIdx}`}
+              style={{
+                position: 'absolute',
+                left:         seg.x - r,
+                top:          seg.y - r,
+                width:        r * 2,
+                height:       r * 2,
+                borderRadius: r,
+                backgroundColor: snakeColor,
+                opacity:      isBoost ? alpha * 0.70 : alpha,
+              }}
+            />
+          );
+        })}
+
         {/* ── Head ── */}
-        {segments[0] && (
-          <>
-            {/* Outer glow ring */}
-            <View
-              style={[
-                styles.segment,
-                {
-                  left: segments[0].x - HEAD_RADIUS * 1.7,
-                  top: segments[0].y - HEAD_RADIUS * 1.7,
-                  width: HEAD_RADIUS * 3.4,
-                  height: HEAD_RADIUS * 3.4,
-                  borderRadius: HEAD_RADIUS * 1.7,
-                  backgroundColor: headGlowColor,
-                  opacity: isBoost ? 0.28 : 0.15,
-                },
-              ]}
-            />
-            {/* Head circle */}
-            <View
-              style={[
-                styles.head,
-                {
-                  left: segments[0].x - HEAD_RADIUS,
-                  top: segments[0].y - HEAD_RADIUS,
-                  width: HEAD_RADIUS * 2,
-                  height: HEAD_RADIUS * 2,
-                  borderRadius: HEAD_RADIUS,
-                  backgroundColor: headGlowColor,
-                  shadowColor: headGlowColor,
-                  borderColor: isBoost ? '#FFFFFF' : 'rgba(255,255,255,0.35)',
-                },
-              ]}
-            />
-          </>
-        )}
+        {segments[0] && (() => {
+          const h = segments[0];
+          return (
+            <>
+              {/* Outer glow halo */}
+              <View style={{
+                position: 'absolute',
+                left:         h.x - HEAD_R * 2.2,
+                top:          h.y - HEAD_R * 2.2,
+                width:        HEAD_R * 4.4,
+                height:       HEAD_R * 4.4,
+                borderRadius: HEAD_R * 2.2,
+                backgroundColor: headGlow,
+                opacity: isBoost ? 0.28 : 0.12,
+              }} />
+              {/* Mid glow */}
+              <View style={{
+                position: 'absolute',
+                left:         h.x - HEAD_R * 1.45,
+                top:          h.y - HEAD_R * 1.45,
+                width:        HEAD_R * 2.9,
+                height:       HEAD_R * 2.9,
+                borderRadius: HEAD_R * 1.45,
+                backgroundColor: headGlow,
+                opacity: isBoost ? 0.20 : 0.09,
+              }} />
+              {/* Head circle */}
+              <View style={[styles.head, {
+                left:            h.x - HEAD_R,
+                top:             h.y - HEAD_R,
+                width:           HEAD_R * 2,
+                height:          HEAD_R * 2,
+                borderRadius:    HEAD_R,
+                backgroundColor: headGlow,
+                shadowColor:     headGlow,
+                borderColor:     isBoost ? '#FFFFFF' : 'rgba(255,255,255,0.45)',
+              }]} />
+            </>
+          );
+        })()}
       </View>
 
       {/* ── HUD ── */}
@@ -427,11 +577,7 @@ export default function SnakeShiftScreen() {
           onPress={togglePause}
           hitSlop={{ top: 10, left: 10, right: 10, bottom: 10 }}
         >
-          <Ionicons
-            name={isPaused ? 'play' : 'pause'}
-            size={16}
-            color="rgba(255,255,255,0.55)"
-          />
+          <Ionicons name={isPaused ? 'play' : 'pause'} size={16} color="rgba(255,255,255,0.55)" />
         </TouchableOpacity>
 
         <View style={styles.hudCenter}>
@@ -450,16 +596,16 @@ export default function SnakeShiftScreen() {
         </TouchableOpacity>
       </View>
 
-      {/* ── Boost indicator ── */}
+      {/* ── Boost badge ── */}
       {isBoost && (
-        <View style={[styles.boostBadge, { bottom: insets.bottom + 48 }]}>
+        <View style={[styles.boostBadge, { bottom: insets.bottom + 52 }]}>
           <Text style={styles.boostText}>⚡ BOOST</Text>
         </View>
       )}
 
-      {/* ── Swipe hint (first 4m) ── */}
+      {/* ── Swipe hint (first 4 m) ── */}
       {eng.status === 'playing' && distanceM < 4 && !isBoost && (
-        <View style={[styles.hintWrap, { bottom: insets.bottom + 48 }]}>
+        <View style={[styles.hintWrap, { bottom: insets.bottom + 52 }]}>
           <Text style={styles.hintText}>SWIPE TO TURN  ·  HOLD FOR BOOST</Text>
         </View>
       )}
@@ -506,6 +652,7 @@ export default function SnakeShiftScreen() {
   );
 }
 
+// ─── Styles ─────────────────────────────────────────────────────────────────
 const styles = StyleSheet.create({
   root: {
     flex: 1,
@@ -516,185 +663,200 @@ const styles = StyleSheet.create({
   // ── Arena ──
   arena: {
     position: 'absolute',
-    width: ARENA_W,
+    width:  ARENA_W,
     height: ARENA_H,
     left: 0,
-    top: 0,
-    backgroundColor: '#07071C',
+    top:  0,
+    backgroundColor: '#06061C',
   },
-  arenaBorder: {
+  arenaBorderOuter: {
     position: 'absolute',
-    inset: 3,
+    inset:       0,
+    borderWidth: 8,
+    borderColor: 'rgba(94,92,230,0.06)',
+    borderRadius: 2,
+  },
+  arenaBorderInner: {
+    position: 'absolute',
+    inset:       5,
     borderWidth: 1.5,
-    borderColor: 'rgba(94,92,230,0.2)',
-    borderRadius: 6,
+    borderColor: 'rgba(94,92,230,0.22)',
+    borderRadius: 2,
   },
-  cornerMark: {
-    position: 'absolute',
-    width: 20,
-    height: 20,
-    borderColor: 'rgba(94,92,230,0.4)',
-    borderWidth: 2,
-    borderRadius: 3,
+  corner: {
+    position:    'absolute',
+    width:       22,
+    height:      22,
+    borderWidth: 2.5,
+    borderColor: 'rgba(94,92,230,0.50)',
+    borderRadius: 4,
   },
-  segment: {
-    position: 'absolute',
-  },
+
+  // ── Head ──
   head: {
-    position: 'absolute',
+    position:    'absolute',
     borderWidth: 2,
-    shadowOffset: { width: 0, height: 0 },
+    shadowOffset:  { width: 0, height: 0 },
     shadowOpacity: 1,
-    shadowRadius: 14,
-    elevation: 14,
+    shadowRadius:  16,
+    elevation:     16,
   },
 
   // ── HUD ──
   hud: {
     position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    flexDirection: 'row',
-    alignItems: 'center',
+    top: 0, left: 0, right: 0,
+    flexDirection:  'row',
+    alignItems:     'center',
     paddingHorizontal: 16,
-    paddingBottom: 10,
+    paddingBottom:  10,
     zIndex: 20,
   },
   hudBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 10,
+    width:           36,
+    height:          36,
+    borderRadius:    10,
     backgroundColor: 'rgba(255,255,255,0.07)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.08)',
+    alignItems:      'center',
+    justifyContent:  'center',
+    borderWidth:     1,
+    borderColor:     'rgba(255,255,255,0.08)',
   },
   hudCenter: {
-    flex: 1,
+    flex:       1,
     alignItems: 'center',
   },
   modeLabel: {
-    fontSize: 10,
-    fontFamily: 'Inter_700Bold',
-    color: '#5E5CE6',
+    fontSize:    10,
+    fontFamily:  'Inter_700Bold',
+    color:       '#5E5CE6',
     letterSpacing: 3,
   },
   distText: {
-    fontSize: 26,
+    fontSize:   26,
     fontFamily: 'Inter_700Bold',
-    color: '#FFFFFF',
-    marginTop: 2,
+    color:      '#FFFFFF',
+    marginTop:  2,
+  },
+
+  // ── Boost vignette (screen-edge glow when boosting) ──
+  boostVignette: {
+    ...StyleSheet.absoluteFillObject,
+    borderWidth: 18,
+    borderColor: 'rgba(255,215,0,0.12)',
+    borderRadius: 0,
+    zIndex: 5,
   },
 
   // ── Boost badge ──
   boostBadge: {
-    position: 'absolute',
-    alignSelf: 'center',
-    backgroundColor: 'rgba(255,215,0,0.12)',
-    borderRadius: 24,
+    position:        'absolute',
+    alignSelf:       'center',
+    backgroundColor: 'rgba(255,215,0,0.10)',
+    borderRadius:    24,
     paddingHorizontal: 22,
     paddingVertical: 8,
-    borderWidth: 1,
-    borderColor: 'rgba(255,215,0,0.35)',
+    borderWidth:     1,
+    borderColor:     'rgba(255,215,0,0.32)',
+    zIndex: 20,
   },
   boostText: {
-    fontSize: 13,
+    fontSize:   13,
     fontFamily: 'Inter_700Bold',
-    color: '#FFD700',
+    color:      '#FFD700',
     letterSpacing: 2,
   },
 
   // ── Hint ──
   hintWrap: {
-    position: 'absolute',
+    position:  'absolute',
     alignSelf: 'center',
+    zIndex:    20,
   },
   hintText: {
-    fontSize: 10,
+    fontSize:   10,
     fontFamily: 'Inter_500Medium',
-    color: 'rgba(255,255,255,0.25)',
+    color:      'rgba(255,255,255,0.25)',
     letterSpacing: 1.5,
   },
 
   // ── Overlays ──
   overlay: {
     ...StyleSheet.absoluteFillObject,
-    alignItems: 'center',
-    justifyContent: 'center',
+    alignItems:      'center',
+    justifyContent:  'center',
     backgroundColor: 'rgba(5,5,18,0.72)',
     zIndex: 30,
   },
   dimOverlay: {
     backgroundColor: 'rgba(5,5,18,0.92)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 14,
+    alignItems:      'center',
+    justifyContent:  'center',
+    gap:    14,
     zIndex: 50,
   },
   countdownNum: {
-    fontSize: 96,
+    fontSize:   96,
     fontFamily: 'Inter_700Bold',
-    color: '#FFFFFF',
-    textShadowColor: '#5E5CE6',
+    color:      '#FFFFFF',
+    textShadowColor:  '#5E5CE6',
     textShadowOffset: { width: 0, height: 0 },
     textShadowRadius: 32,
   },
   countdownSub: {
-    fontSize: 14,
+    fontSize:   14,
     fontFamily: 'Inter_500Medium',
-    color: '#5555AA',
+    color:      '#5555AA',
     letterSpacing: 4,
-    marginTop: 8,
+    marginTop:  8,
   },
   overlayTitle: {
-    fontSize: 34,
+    fontSize:   34,
     fontFamily: 'Inter_700Bold',
-    color: '#FFFFFF',
+    color:      '#FFFFFF',
     letterSpacing: 5,
     marginBottom: 6,
   },
   deadTitle: {
-    color: '#FF2D78',
+    color:        '#FF2D78',
     letterSpacing: 3,
   },
   deadSub: {
-    fontSize: 16,
+    fontSize:   16,
     fontFamily: 'Inter_400Regular',
-    color: 'rgba(255,255,255,0.5)',
+    color:      'rgba(255,255,255,0.5)',
     marginBottom: 6,
   },
   primaryBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
+    flexDirection:   'row',
+    alignItems:      'center',
+    gap:             10,
     backgroundColor: '#5E5CE6',
-    borderRadius: 16,
+    borderRadius:    16,
     paddingHorizontal: 36,
     paddingVertical: 14,
   },
   primaryBtnText: {
-    fontSize: 16,
+    fontSize:   16,
     fontFamily: 'Inter_700Bold',
-    color: '#FFFFFF',
+    color:      '#FFFFFF',
     letterSpacing: 1,
   },
   secondaryBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
+    flexDirection:   'row',
+    alignItems:      'center',
+    gap:             8,
     backgroundColor: 'rgba(255,255,255,0.08)',
-    borderRadius: 16,
+    borderRadius:    16,
     paddingHorizontal: 36,
     paddingVertical: 14,
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.12)',
+    borderWidth:     1,
+    borderColor:     'rgba(255,255,255,0.12)',
   },
   secondaryBtnText: {
-    fontSize: 15,
+    fontSize:   15,
     fontFamily: 'Inter_600SemiBold',
-    color: '#FFFFFF',
+    color:      '#FFFFFF',
     letterSpacing: 0.5,
   },
 });
