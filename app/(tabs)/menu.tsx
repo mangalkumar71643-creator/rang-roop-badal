@@ -43,6 +43,13 @@ const MODES = [
   },
 ];
 
+const SNAKE_SHIFT_MODE = {
+  label: 'Snake Shift',
+  desc: 'Swipe to steer · Hold to boost',
+  icon: 'pulse' as const,
+  grad: ['#30D158', '#00D4FF'] as [string, string],
+};
+
 export default function MenuScreen() {
   const insets = useSafeAreaInsets();
   const colors = useColors();
@@ -73,6 +80,10 @@ export default function MenuScreen() {
       pathname: '/game',
       params: { mode, characterId: playerData.selectedCharacter },
     });
+  };
+
+  const handleSnakeShift = () => {
+    router.push('/snake-shift');
   };
 
   return (
@@ -152,6 +163,29 @@ export default function MenuScreen() {
             </LinearGradient>
           </Pressable>
         ))}
+
+        {/* Snake Shift */}
+        <Pressable
+          onPress={handleSnakeShift}
+          style={({ pressed }) => [styles.modeCard, pressed && styles.modeCardPressed]}
+        >
+          <LinearGradient
+            colors={SNAKE_SHIFT_MODE.grad}
+            start={{ x: 0, y: 0 }}
+            end={{ x: 1, y: 1 }}
+            style={styles.modeGrad}
+          >
+            <Ionicons name={SNAKE_SHIFT_MODE.icon} size={28} color="#FFFFFF" />
+            <View style={styles.modeText}>
+              <Text style={styles.modeLabel}>{SNAKE_SHIFT_MODE.label}</Text>
+              <Text style={styles.modeDesc}>{SNAKE_SHIFT_MODE.desc}</Text>
+            </View>
+            <View style={styles.newBadge}>
+              <Text style={styles.newBadgeText}>NEW</Text>
+            </View>
+            <Ionicons name="chevron-forward" size={20} color="rgba(255,255,255,0.6)" />
+          </LinearGradient>
+        </Pressable>
       </Animated.View>
 
       {/* Bottom nav */}
@@ -260,6 +294,13 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
   },
   highScoreVal: { fontSize: 13, fontFamily: 'Inter_700Bold', color: '#FFFFFF' },
+  newBadge: {
+    backgroundColor: 'rgba(0,0,0,0.25)',
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  newBadgeText: { fontSize: 11, fontFamily: 'Inter_700Bold', color: '#FFFFFF', letterSpacing: 1 },
   bottomNav: {
     flexDirection: 'row',
     justifyContent: 'space-around',

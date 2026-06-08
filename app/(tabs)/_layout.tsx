@@ -13,6 +13,7 @@ export default function GameLayout() {
       <Stack.Screen name="daily-reward" options={{ animation: 'slide_from_bottom' }} />
       <Stack.Screen name="settings" options={{ animation: 'slide_from_right' }} />
       <Stack.Screen name="achievements" options={{ animation: 'slide_from_right' }} />
+      <Stack.Screen name="snake-shift" options={{ animation: 'none', gestureEnabled: false }} />
     </Stack>
   );
 }
