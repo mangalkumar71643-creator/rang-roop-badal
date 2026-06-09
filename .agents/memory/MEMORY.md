@@ -1,0 +1,1 @@
+- [Snake Shift Phase 2 arch](snake-shift-p2.md) — gameTickFnRef pattern avoids stale closures; all world state lives in a single worldRef.

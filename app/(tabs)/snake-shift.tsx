@@ -1,8 +1,14 @@
+/**
+ * Snake Shift – Phase 2
+ * Preserves all Phase 1 visuals (arena, camera, boost trail).
+ * Adds: Bot AI · Shape Collection · Scoring · Player-Bot Collision.
+ */
+
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { LinearGradient } from 'expo-linear-gradient';
 import { router } from 'expo-router';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Dimensions,
   PanResponder,
@@ -14,288 +20,478 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { CHARACTERS, GAME_COLORS } from '@/constants/gameConfig';
+import { CHARACTERS, GAME_COLORS, GAME_SHAPE_NAMES } from '@/constants/gameConfig';
+import type { GameShape } from '@/constants/gameConfig';
 import { usePlayer } from '@/context/PlayerContext';
 
 const { width: SW, height: SH } = Dimensions.get('window');
 
-// ─── Arena ─────────────────────────────────────────────────────────────────
+// ─── Arena ──────────────────────────────────────────────────────────────────
 const ARENA_W = 4000;
 const ARENA_H = 4000;
-const START_X  = ARENA_W / 2;
-const START_Y  = ARENA_H / 2;
 
-// ─── Snake ─────────────────────────────────────────────────────────────────
-const HEAD_R       = 15;
-const BODY_R       = 11;
-const SEG_GAP      = 22;   // target px between body segment centres
-const NUM_SEGMENTS = 14;   // head + 13 body
-const TRAIL_SEGS   = 7;    // how many segments show boost trail
+// ─── Snake geometry ──────────────────────────────────────────────────────────
+const HEAD_R         = 15;
+const BODY_R         = 11;
+const SEG_GAP        = 22;   // px between body-segment centres
+const BASE_SEGS      = 10;   // starting body length
+const SEGS_PER_TYPE  = 2;    // body grows this much per new unique shape type
+const MAX_SEGS       = BASE_SEGS + 5 * SEGS_PER_TYPE; // 5 shape types max
+const TRAIL_SEGS     = 7;
 
-// ─── Speed ─────────────────────────────────────────────────────────────────
+// ─── Speed ───────────────────────────────────────────────────────────────────
 const NORMAL_SPEED = 3.8;
-const BOOST_SPEED  = 11.4; // exactly 3×
+const BOOST_SPEED  = 11.4;  // exactly 3×
 const SPEED_LERP   = 0.12;
 
-// ─── Steering ──────────────────────────────────────────────────────────────
-// Max radians the snake's heading changes per game tick.
-// High enough to feel responsive, low enough for visible curves.
-const MAX_TURN_RATE = 0.22;
+// ─── Steering ────────────────────────────────────────────────────────────────
+const MAX_TURN_RATE = 0.22;  // radians / tick
 
-// ─── Camera ────────────────────────────────────────────────────────────────
-const CAM_LERP  = 0.10;  // lower = smoother lag
-const CAM_AHEAD = 72;    // px ahead of head the camera targets
+// ─── Camera ──────────────────────────────────────────────────────────────────
+const CAM_LERP  = 0.10;
+const CAM_AHEAD = 72;
 
-// ─── Arena decoration ──────────────────────────────────────────────────────
-const GRID_SPACING = 100; // dot grid spacing (px)
+// ─── Grid ────────────────────────────────────────────────────────────────────
+const GRID_SPACING = 100;
+const TICK_MS      = 16;     // ~60 fps
 
-const TICK_MS = 16; // ~60 fps
+// ─── Game rules ──────────────────────────────────────────────────────────────
+const TOTAL_MATCH_SHAPES = 48;  // shapes to collect in match (bot starts at 1 bonus)
+const SHAPES_ON_FIELD    = 15;  // maintained on screen until pool runs out
+const INITIAL_BOT_SCORE  = 1;
+const SHAPE_R            = 16;  // visual radius of field items
+const COLLECT_R          = 28;  // pickup trigger radius
+const COLLISION_DIST     = HEAD_R + BODY_R + 4;  // ~30 px
 
-// ──────────────────────────────────────────────────────────────────────────
+// ─── Bot AI ──────────────────────────────────────────────────────────────────
+const BOT_START_X        = 2680;
+const BOT_START_Y        = 2680;
+const BOT_INIT_ANGLE     = -(Math.PI * 0.75);  // heading up-left
+const BOT_AI_RETICK      = 45;
+const BOT_BOOST_DURATION = 100;
+const BOT_BOOST_CHANCE   = BOT_BOOST_DURATION * 0.004; // per AI tick
+const BOT_WALL_MARGIN    = 260;
+const BOT_COLOR          = '#FF375F';
+
+// ─── Shape visuals ───────────────────────────────────────────────────────────
+const SHAPE_FIELD_COLORS = [
+  '#FFD60A', '#00D4FF', '#34C759', '#BF5AF2', '#FF9500', '#5E5CE6', '#FF4444',
+];
+const SHAPE_SYMBOLS: Record<GameShape, string> = {
+  Circle:   '●',
+  Square:   '■',
+  Triangle: '▲',
+  Star:     '★',
+  Hexagon:  '⬡',
+};
+
+// ─── Types ───────────────────────────────────────────────────────────────────
 interface Vec2       { x: number; y: number }
-type   GameStatus  = 'countdown' | 'playing' | 'paused' | 'dead';
+type   GameStatus  = 'countdown' | 'playing' | 'paused' | 'dead' | 'gameover';
 
-interface Engine {
-  status:      GameStatus;
-  angle:       number; // current heading in radians (0=right, -π/2=up)
-  targetAngle: number; // where we're turning toward
-  path:        Vec2[]; // path[0] = head tip
-  speed:       number;
-  camX:        number;
-  camY:        number;
-  distance:    number;
-  isBoost:     boolean;
+interface CollectedSeg {
+  shape: GameShape;
+  count: number;
+  color: string; // color of the first item of this type collected
 }
 
-// ─── Angle helpers ─────────────────────────────────────────────────────────
+interface SnakeCore {
+  angle:         number;
+  targetAngle:   number;
+  path:          Vec2[];   // [0] = head tip (most recent)
+  speed:         number;
+  isBoost:       boolean;
+  score:         number;
+  numSegs:       number;
+  collectedSegs: CollectedSeg[];
+}
 
-/** Shortest signed difference between two angles, clamped to [-π, π]. */
+interface BotExtra {
+  aiTimer:    number;  // ticks until next AI decision
+  boostTimer: number;  // remaining ticks of current boost
+}
+
+interface ShapeItem {
+  id:    string;
+  x:     number;
+  y:     number;
+  shape: GameShape;
+  color: string;
+}
+
+interface World {
+  status:        GameStatus;
+  player:        SnakeCore;
+  bot:           SnakeCore & BotExtra;
+  shapes:        ShapeItem[];
+  shapesSpawned: number;  // total ever placed (max = TOTAL_MATCH_SHAPES)
+  camX:          number;
+  camY:          number;
+  wallDeath:     boolean;
+}
+
+// ─── Math helpers ────────────────────────────────────────────────────────────
 function angleDiff(from: number, to: number): number {
   let d = to - from;
   while (d >  Math.PI) d -= 2 * Math.PI;
   while (d < -Math.PI) d += 2 * Math.PI;
   return d;
 }
-
-/** Snap a swipe vector to the nearest 90° heading in radians. */
 function swipeToAngle(dx: number, dy: number): number {
-  const raw = Math.atan2(dy, dx);
-  return Math.round(raw / (Math.PI / 2)) * (Math.PI / 2);
+  return Math.round(Math.atan2(dy, dx) / (Math.PI / 2)) * (Math.PI / 2);
+}
+function isReversal(cur: number, req: number): boolean {
+  return Math.abs(angleDiff(cur, req)) > Math.PI * 0.75;
+}
+function dist2(a: Vec2, b: Vec2): number {
+  const dx = a.x - b.x, dy = a.y - b.y;
+  return Math.sqrt(dx * dx + dy * dy);
 }
 
-/** True when the requested heading is a near-180° reversal of current. */
-function isReversal(current: number, requested: number): boolean {
-  return Math.abs(angleDiff(current, requested)) > Math.PI * 0.75;
-}
-
-// ─── Initial state ─────────────────────────────────────────────────────────
-
-function buildInitialPath(): Vec2[] {
-  const count = (NUM_SEGMENTS + 4) * Math.ceil(SEG_GAP / NORMAL_SPEED) + 80;
-  // Snake starts moving up (angle = -π/2), so older positions are below start.
+// ─── Path builder ────────────────────────────────────────────────────────────
+function buildPath(sx: number, sy: number, angle: number, numSegs: number): Vec2[] {
+  const count = (numSegs + 4) * Math.ceil(SEG_GAP / NORMAL_SPEED) + 80;
   return Array.from({ length: count }, (_, i) => ({
-    x: START_X,
-    y: START_Y + i * NORMAL_SPEED,
+    x: sx - Math.cos(angle) * i * NORMAL_SPEED,
+    y: sy - Math.sin(angle) * i * NORMAL_SPEED,
   }));
 }
 
-function freshEngine(): Engine {
-  const init = -Math.PI / 2; // pointing up
+// ─── Body positions (sampled from path) ──────────────────────────────────────
+function getBodyPositions(snake: SnakeCore): Vec2[] {
+  const step = Math.max(1, Math.round(SEG_GAP / Math.max(snake.speed, NORMAL_SPEED)));
+  const out: Vec2[] = [];
+  for (let i = 0; i < snake.numSegs; i++) {
+    const idx = i === 0 ? 0 : i * step;
+    const pos = snake.path[Math.min(idx, snake.path.length - 1)];
+    if (pos) out.push(pos);
+  }
+  return out;
+}
+
+// ─── Shape spawning ──────────────────────────────────────────────────────────
+let _shapeSeq = 0;
+function spawnShape(existing: ShapeItem[]): ShapeItem {
+  const M = 300;
+  let x = M, y = M;
+  for (let t = 0; t < 20; t++) {
+    const nx = M + Math.random() * (ARENA_W - M * 2);
+    const ny = M + Math.random() * (ARENA_H - M * 2);
+    if (!existing.some(s => dist2({ x: nx, y: ny }, s) < 220)) { x = nx; y = ny; break; }
+  }
   return {
-    status:      'countdown',
-    angle:       init,
-    targetAngle: init,
-    path:        buildInitialPath(),
-    speed:       NORMAL_SPEED,
-    camX:        START_X,
-    camY:        START_Y - CAM_AHEAD,
-    distance:    0,
-    isBoost:     false,
+    id:    `sh${_shapeSeq++}`,
+    x, y,
+    shape: GAME_SHAPE_NAMES[Math.floor(Math.random() * GAME_SHAPE_NAMES.length)],
+    color: SHAPE_FIELD_COLORS[Math.floor(Math.random() * SHAPE_FIELD_COLORS.length)],
   };
 }
 
-// ─── Static arena decorations (computed once at module load) ───────────────
+function makeInitialShapes(): ShapeItem[] {
+  const arr: ShapeItem[] = [];
+  for (let i = 0; i < SHAPES_ON_FIELD; i++) arr.push(spawnShape(arr));
+  return arr;
+}
 
+// ─── Collect a shape into a snake ────────────────────────────────────────────
+function collectShape(snake: SnakeCore, item: ShapeItem): void {
+  snake.score += 1;
+  const existing = snake.collectedSegs.find(s => s.shape === item.shape);
+  if (existing) {
+    existing.count += 1;
+    // Same type → no new body segment; just increment counter
+  } else {
+    snake.collectedSegs.push({ shape: item.shape, count: 1, color: item.color });
+    snake.numSegs = Math.min(MAX_SEGS, snake.numSegs + SEGS_PER_TYPE);
+  }
+}
+
+// ─── Bot AI ──────────────────────────────────────────────────────────────────
+function botWallAvoid(bot: SnakeCore & BotExtra): void {
+  const h = bot.path[0];
+  let ax = 0, ay = 0;
+  if (h.x < BOT_WALL_MARGIN)            ax += 1;
+  if (h.x > ARENA_W - BOT_WALL_MARGIN)  ax -= 1;
+  if (h.y < BOT_WALL_MARGIN)            ay += 1;
+  if (h.y > ARENA_H - BOT_WALL_MARGIN)  ay -= 1;
+  if (ax !== 0 || ay !== 0) {
+    const safe = Math.atan2(ay, ax);
+    if (!isReversal(bot.angle, safe)) bot.targetAngle = safe;
+  }
+}
+
+function runBotAI(world: World): void {
+  const bot    = world.bot;
+  const player = world.player;
+  const head   = bot.path[0];
+
+  // ── Wall avoidance (every tick, highest priority) ──
+  botWallAvoid(bot);
+
+  // ── AI decision (every BOT_AI_RETICK ticks) ──
+  bot.aiTimer--;
+  if (bot.aiTimer > 0) return;
+  bot.aiTimer = BOT_AI_RETICK + Math.floor(Math.random() * 25);
+
+  // Boost management
+  if (bot.boostTimer > 0) {
+    bot.boostTimer--;
+    bot.isBoost = bot.boostTimer > 0;
+  } else if (Math.random() < BOT_BOOST_CHANCE) {
+    bot.boostTimer = BOT_BOOST_DURATION;
+    bot.isBoost    = true;
+  }
+
+  // Choose target based on score gap
+  const scoreDiff = bot.score - player.score;
+  let target: Vec2;
+
+  const nearestShape = world.shapes.reduce<ShapeItem | null>((best, s) =>
+    (!best || dist2(head, s) < dist2(head, best)) ? s : best, null);
+
+  if (scoreDiff <= 0) {
+    // Bot is behind or tied → aggressively collect nearest shape
+    target = nearestShape ?? player.path[0];
+  } else if (scoreDiff === 1) {
+    // Exactly 1 ahead → mostly collect, sometimes pressure
+    target = Math.random() < 0.25 ? player.path[0] : (nearestShape ?? player.path[0]);
+  } else {
+    // 2+ ahead → can afford to chase/block player more
+    target = Math.random() < 0.45 ? player.path[0] : (nearestShape ?? player.path[0]);
+  }
+
+  const angleToTarget = Math.atan2(target.y - head.y, target.x - head.x);
+  if (!isReversal(bot.angle, angleToTarget)) bot.targetAngle = angleToTarget;
+}
+
+// ─── World factory ───────────────────────────────────────────────────────────
+function freshWorld(): World {
+  const pAngle = -Math.PI / 2; // player starts heading up
+  return {
+    status: 'countdown',
+    player: {
+      angle:         pAngle,
+      targetAngle:   pAngle,
+      path:          buildPath(ARENA_W / 2, ARENA_H / 2, pAngle, BASE_SEGS),
+      speed:         NORMAL_SPEED,
+      isBoost:       false,
+      score:         0,
+      numSegs:       BASE_SEGS,
+      collectedSegs: [],
+    },
+    bot: {
+      angle:         BOT_INIT_ANGLE,
+      targetAngle:   BOT_INIT_ANGLE,
+      path:          buildPath(BOT_START_X, BOT_START_Y, BOT_INIT_ANGLE, BASE_SEGS),
+      speed:         NORMAL_SPEED,
+      isBoost:       false,
+      score:         INITIAL_BOT_SCORE,
+      numSegs:       BASE_SEGS,
+      collectedSegs: [],
+      aiTimer:       BOT_AI_RETICK,
+      boostTimer:    0,
+    },
+    shapes:        makeInitialShapes(),
+    shapesSpawned: SHAPES_ON_FIELD,
+    camX:          ARENA_W / 2,
+    camY:          ARENA_H / 2 - CAM_AHEAD,
+    wallDeath:     false,
+  };
+}
+
+// ─── Static arena decorations (Phase 1, unchanged) ───────────────────────────
 interface LightPool { x: number; y: number; r: number; color: string; opacity: number }
 interface ZoneRing  { x: number; y: number; r: number }
 
 const LIGHT_POOLS: LightPool[] = (() => {
-  const colors = ['#5E5CE6', '#00D4FF', '#34C759', '#FF375F', '#FFD700', '#BF5AF2'];
-  const pts: [number, number][] = [
-    [500, 500], [1400, 350], [2000, 700], [2800, 300], [3500, 600],
-    [700, 1300], [1600, 1100], [2500, 900], [3400, 1300],
-    [350, 2000], [1200, 2500], [2000, 2000], [3000, 2300], [3600, 1800],
-    [550, 2900], [1800, 3100], [2600, 2800], [3400, 3100],
-    [400, 3500], [1500, 3700], [2200, 3400], [3100, 3600], [3600, 3300],
+  const cols = ['#5E5CE6','#00D4FF','#34C759','#FF375F','#FFD700','#BF5AF2'];
+  const pts: [number,number][] = [
+    [500,500],[1400,350],[2000,700],[2800,300],[3500,600],
+    [700,1300],[1600,1100],[2500,900],[3400,1300],
+    [350,2000],[1200,2500],[2000,2000],[3000,2300],[3600,1800],
+    [550,2900],[1800,3100],[2600,2800],[3400,3100],
+    [400,3500],[1500,3700],[2200,3400],[3100,3600],[3600,3300],
   ];
-  return pts.map(([x, y], i) => ({
-    x, y,
-    r: 200 + (i % 5) * 60,
-    color:   colors[i % colors.length],
-    opacity: 0.035 + (i % 4) * 0.015,
-  }));
+  return pts.map(([x,y],i)=>({x,y,r:200+(i%5)*60,color:cols[i%cols.length],opacity:0.035+(i%4)*0.015}));
 })();
 
 const ZONE_RINGS: ZoneRing[] = [
-  { x: 1000, y: 1000, r: 280 },
-  { x: 3000, y: 1000, r: 240 },
-  { x: 2000, y: 2000, r: 380 },
-  { x: 1000, y: 3000, r: 260 },
-  { x: 3000, y: 3000, r: 300 },
-  { x: 500,  y: 2000, r: 180 },
-  { x: 3500, y: 2000, r: 200 },
-  { x: 2000, y: 500,  r: 220 },
-  { x: 2000, y: 3500, r: 220 },
+  {x:1000,y:1000,r:280},{x:3000,y:1000,r:240},{x:2000,y:2000,r:380},
+  {x:1000,y:3000,r:260},{x:3000,y:3000,r:300},{x:500,y:2000,r:180},
+  {x:3500,y:2000,r:200},{x:2000,y:500,r:220},{x:2000,y:3500,r:220},
 ];
 
-// ──────────────────────────────────────────────────────────────────────────
+// ─── Component ───────────────────────────────────────────────────────────────
 export default function SnakeShiftScreen() {
-  const insets   = useSafeAreaInsets();
+  const insets     = useSafeAreaInsets();
   const { playerData } = usePlayer();
-  const character  = CHARACTERS.find((c) => c.id === playerData.selectedCharacter) ?? CHARACTERS[0];
+  const character  = CHARACTERS.find(c => c.id === playerData.selectedCharacter) ?? CHARACTERS[0];
   const snakeColor = GAME_COLORS[character.defaultColor];
 
   const [tick,      setTick]      = useState(0);
   const [countdown, setCountdown] = useState(3);
   const [isPaused,  setIsPaused]  = useState(false);
 
-  const engRef          = useRef<Engine>(freshEngine());
-  const gameLoopRef     = useRef<ReturnType<typeof setInterval> | null>(null);
-  const countdownRef    = useRef<ReturnType<typeof setInterval> | null>(null);
-  const isPressingRef   = useRef(false);
-  const swipingRef      = useRef(false);
-  const holdTimerRef    = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const worldRef      = useRef<World>(freshWorld());
+  const gameLoopRef   = useRef<ReturnType<typeof setInterval> | null>(null);
+  const countdownRef  = useRef<ReturnType<typeof setInterval> | null>(null);
+  const isPressingRef = useRef(false);
+  const swipingRef    = useRef(false);
+  const holdTimerRef  = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const forceRender = useCallback(() => setTick((t) => t + 1), []);
+  const forceRender = useCallback(() => setTick(t => t + 1), []);
 
-  // ─── Loop control ────────────────────────────────────────────────────────
   const stopLoop = useCallback(() => {
-    if (gameLoopRef.current) {
-      clearInterval(gameLoopRef.current);
-      gameLoopRef.current = null;
-    }
+    if (gameLoopRef.current) { clearInterval(gameLoopRef.current); gameLoopRef.current = null; }
   }, []);
 
-  // ─── Core game tick ──────────────────────────────────────────────────────
-  const gameTick = useCallback(() => {
-    const eng = engRef.current;
-    if (eng.status !== 'playing') return;
+  // ─── Game tick (ref pattern keeps it always fresh, no stale closures) ──────
+  const tickFnRef = useRef<() => void>(() => {});
+  tickFnRef.current = () => {
+    const w = worldRef.current;
+    if (w.status !== 'playing') return;
 
-    // 1. Smooth speed transition
-    const targetSpeed = eng.isBoost ? BOOST_SPEED : NORMAL_SPEED;
-    eng.speed += (targetSpeed - eng.speed) * SPEED_LERP;
+    const p = w.player;
+    const b = w.bot;
 
-    // 2. Smooth angle turn (creates soft curves)
-    const diff = angleDiff(eng.angle, eng.targetAngle);
-    const turn = Math.min(Math.abs(diff), MAX_TURN_RATE) * Math.sign(diff);
-    eng.angle += turn;
+    // ── Player ──────────────────────────────────────────────────────────────
+    p.speed += ((p.isBoost ? BOOST_SPEED : NORMAL_SPEED) - p.speed) * SPEED_LERP;
+    const pd = angleDiff(p.angle, p.targetAngle);
+    p.angle += Math.min(Math.abs(pd), MAX_TURN_RATE) * Math.sign(pd);
+    const pcA = Math.cos(p.angle), psA = Math.sin(p.angle);
+    const pOld = p.path[0];
+    const pNew: Vec2 = { x: pOld.x + pcA * p.speed, y: pOld.y + psA * p.speed };
 
-    // 3. Advance head position
-    const head = eng.path[0];
-    const cosA = Math.cos(eng.angle);
-    const sinA = Math.sin(eng.angle);
-    const newHead: Vec2 = {
-      x: head.x + cosA * eng.speed,
-      y: head.y + sinA * eng.speed,
-    };
-
-    // 4. Wall collision
-    if (
-      newHead.x < HEAD_R          || newHead.x > ARENA_W - HEAD_R ||
-      newHead.y < HEAD_R          || newHead.y > ARENA_H - HEAD_R
-    ) {
-      eng.status = 'dead';
-      stopLoop();
-      forceRender();
-      return;
+    // Wall death for player
+    if (pNew.x < HEAD_R || pNew.x > ARENA_W - HEAD_R ||
+        pNew.y < HEAD_R || pNew.y > ARENA_H - HEAD_R) {
+      w.status = 'dead'; w.wallDeath = true;
+      stopLoop(); forceRender(); return;
     }
 
-    // 5. Prepend head to path, trim old tail
-    eng.path.unshift(newHead);
-    const segStep = Math.max(1, Math.round(SEG_GAP / eng.speed));
-    const needed  = (NUM_SEGMENTS + 4) * segStep + 30;
-    if (eng.path.length > needed) eng.path.length = needed;
+    p.path.unshift(pNew);
+    const pStep    = Math.max(1, Math.round(SEG_GAP / p.speed));
+    const pNeeded  = (p.numSegs + 4) * pStep + 30;
+    if (p.path.length > pNeeded) p.path.length = pNeeded;
 
-    // 6. Camera — smooth follow with look-ahead in movement direction
-    const camTargetX = newHead.x + cosA * CAM_AHEAD;
-    const camTargetY = newHead.y + sinA * CAM_AHEAD;
-    eng.camX += (camTargetX - eng.camX) * CAM_LERP;
-    eng.camY += (camTargetY - eng.camY) * CAM_LERP;
+    // ── Bot ─────────────────────────────────────────────────────────────────
+    b.speed += ((b.isBoost ? BOOST_SPEED : NORMAL_SPEED) - b.speed) * SPEED_LERP;
+    const bd = angleDiff(b.angle, b.targetAngle);
+    b.angle += Math.min(Math.abs(bd), MAX_TURN_RATE) * Math.sign(bd);
+    const bcA = Math.cos(b.angle), bsA = Math.sin(b.angle);
+    const bOld = b.path[0];
+    const bRaw: Vec2 = { x: bOld.x + bcA * b.speed, y: bOld.y + bsA * b.speed };
+    // Bot clamps instead of dying (wall avoidance via AI keeps it from walls)
+    const bNew: Vec2 = {
+      x: Math.max(HEAD_R, Math.min(ARENA_W - HEAD_R, bRaw.x)),
+      y: Math.max(HEAD_R, Math.min(ARENA_H - HEAD_R, bRaw.y)),
+    };
 
-    eng.distance += eng.speed / 60;
+    b.path.unshift(bNew);
+    const bStep   = Math.max(1, Math.round(SEG_GAP / b.speed));
+    const bNeeded = (b.numSegs + 4) * bStep + 30;
+    if (b.path.length > bNeeded) b.path.length = bNeeded;
+
+    // ── Bot AI (every tick: wall avoidance; every N ticks: target decision) ─
+    runBotAI(w);
+
+    // ── Collision: player head vs bot body segments ──────────────────────────
+    const bBodyPos = getBodyPositions(b);
+    const playerHitBot = bBodyPos.some(seg => dist2(pNew, seg) < COLLISION_DIST);
+    if (playerHitBot) {
+      p.score = Math.max(0, p.score - 1);
+      if (Platform.OS !== 'web') Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy);
+    }
+
+    // ── Shape collection ────────────────────────────────────────────────────
+    const remove = new Set<string>();
+    for (const s of w.shapes) {
+      if (!remove.has(s.id) && dist2(pNew, s) < COLLECT_R) {
+        collectShape(p, s); remove.add(s.id);
+      } else if (!remove.has(s.id) && dist2(bNew, s) < COLLECT_R) {
+        collectShape(b, s); remove.add(s.id);
+      }
+    }
+    if (remove.size > 0) {
+      w.shapes = w.shapes.filter(s => !remove.has(s.id));
+      // Respawn until pool exhausted
+      const toSpawn = Math.min(remove.size, TOTAL_MATCH_SHAPES - w.shapesSpawned);
+      for (let i = 0; i < toSpawn; i++) {
+        w.shapes.push(spawnShape(w.shapes));
+        w.shapesSpawned++;
+      }
+    }
+
+    // ── Game over: all shapes collected ─────────────────────────────────────
+    if (w.shapes.length === 0 && w.shapesSpawned >= TOTAL_MATCH_SHAPES) {
+      w.status = 'gameover';
+      stopLoop(); forceRender(); return;
+    }
+
+    // ── Camera ──────────────────────────────────────────────────────────────
+    w.camX += (pNew.x + pcA * CAM_AHEAD - w.camX) * CAM_LERP;
+    w.camY += (pNew.y + psA * CAM_AHEAD - w.camY) * CAM_LERP;
+
     forceRender();
-  }, [stopLoop, forceRender]);
+  };
 
+  // ─── Start game ──────────────────────────────────────────────────────────
   const startGame = useCallback(() => {
-    engRef.current.status = 'playing';
-    gameLoopRef.current   = setInterval(gameTick, TICK_MS);
-  }, [gameTick]);
+    worldRef.current.status = 'playing';
+    gameLoopRef.current = setInterval(() => tickFnRef.current(), TICK_MS);
+  }, []);
 
-  // ─── Steer snake (instant, no reversal) ──────────────────────────────────
+  // ─── Steer player ────────────────────────────────────────────────────────
   const steer = useCallback((newAngle: number) => {
-    const eng = engRef.current;
-    if (eng.status !== 'playing') return;
-    if (isReversal(eng.angle, newAngle)) return;
-    eng.targetAngle = newAngle;
+    const p = worldRef.current.player;
+    if (worldRef.current.status !== 'playing') return;
+    if (isReversal(p.angle, newAngle)) return;
+    p.targetAngle = newAngle;
     if (Platform.OS !== 'web') Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
   }, []);
 
   // ─── Pan responder ───────────────────────────────────────────────────────
-  const panResponder = useMemo(
-    () =>
-      PanResponder.create({
-        onStartShouldSetPanResponder: () => engRef.current.status === 'playing',
-        onMoveShouldSetPanResponder:  () => engRef.current.status === 'playing',
+  const panResponder = React.useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => worldRef.current.status === 'playing',
+    onMoveShouldSetPanResponder:  () => worldRef.current.status === 'playing',
 
-        onPanResponderGrant: () => {
-          isPressingRef.current = true;
-          swipingRef.current    = false;
-          if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
-          // Boost activates after 200 ms of stillness
-          holdTimerRef.current = setTimeout(() => {
-            if (!swipingRef.current && isPressingRef.current) {
-              engRef.current.isBoost = true;
-              forceRender();
-            }
-          }, 200);
-        },
+    onPanResponderGrant: () => {
+      isPressingRef.current = true;
+      swipingRef.current    = false;
+      if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+      // Boost after 180 ms of stillness
+      holdTimerRef.current = setTimeout(() => {
+        if (!swipingRef.current && isPressingRef.current) {
+          worldRef.current.player.isBoost = true;
+          forceRender();
+        }
+      }, 180);
+    },
 
-        onPanResponderMove: (_, gs) => {
-          // Trigger turn as soon as the finger moves beyond threshold —
-          // never wait for release, so steering feels instant.
-          if (!swipingRef.current && (Math.abs(gs.dx) > 8 || Math.abs(gs.dy) > 8)) {
-            swipingRef.current = true;
-            if (holdTimerRef.current) {
-              clearTimeout(holdTimerRef.current);
-              holdTimerRef.current = null;
-            }
-            engRef.current.isBoost = false;
-            steer(swipeToAngle(gs.dx, gs.dy));
-          }
-        },
+    onPanResponderMove: (_, gs) => {
+      // Instant turn as soon as finger moves — never wait for release
+      if (!swipingRef.current && (Math.abs(gs.dx) > 8 || Math.abs(gs.dy) > 8)) {
+        swipingRef.current = true;
+        if (holdTimerRef.current) { clearTimeout(holdTimerRef.current); holdTimerRef.current = null; }
+        worldRef.current.player.isBoost = false;
+        steer(swipeToAngle(gs.dx, gs.dy));
+      }
+    },
 
-        onPanResponderRelease: () => {
-          isPressingRef.current = false;
-          engRef.current.isBoost = false;
-          if (holdTimerRef.current) {
-            clearTimeout(holdTimerRef.current);
-            holdTimerRef.current = null;
-          }
-        },
+    onPanResponderRelease: () => {
+      isPressingRef.current = false;
+      worldRef.current.player.isBoost = false;
+      if (holdTimerRef.current) { clearTimeout(holdTimerRef.current); holdTimerRef.current = null; }
+    },
 
-        onPanResponderTerminate: () => {
-          isPressingRef.current = false;
-          engRef.current.isBoost = false;
-          if (holdTimerRef.current) {
-            clearTimeout(holdTimerRef.current);
-            holdTimerRef.current = null;
-          }
-        },
-      }),
-    [steer, forceRender],
-  );
+    onPanResponderTerminate: () => {
+      isPressingRef.current = false;
+      worldRef.current.player.isBoost = false;
+      if (holdTimerRef.current) { clearTimeout(holdTimerRef.current); holdTimerRef.current = null; }
+    },
+  }), [steer, forceRender]);
 
-  // ─── Countdown on mount ──────────────────────────────────────────────────
+  // ─── Countdown ───────────────────────────────────────────────────────────
   useEffect(() => {
     let count = 3;
     setCountdown(count);
@@ -318,23 +514,22 @@ export default function SnakeShiftScreen() {
 
   // ─── Pause / resume ──────────────────────────────────────────────────────
   const togglePause = useCallback(() => {
-    const eng = engRef.current;
-    if (eng.status === 'playing') {
-      eng.status = 'paused';
-      stopLoop();
-      setIsPaused(true);
-    } else if (eng.status === 'paused') {
-      eng.status = 'playing';
-      gameLoopRef.current = setInterval(gameTick, TICK_MS);
+    const w = worldRef.current;
+    if (w.status === 'playing') {
+      w.status = 'paused'; stopLoop(); setIsPaused(true);
+    } else if (w.status === 'paused') {
+      w.status = 'playing';
+      gameLoopRef.current = setInterval(() => tickFnRef.current(), TICK_MS);
       setIsPaused(false);
     }
-  }, [gameTick, stopLoop]);
+  }, [stopLoop]);
 
   // ─── Restart ─────────────────────────────────────────────────────────────
   const restart = useCallback(() => {
     stopLoop();
     if (countdownRef.current) { clearInterval(countdownRef.current); countdownRef.current = null; }
-    engRef.current = freshEngine();
+    _shapeSeq    = 0;
+    worldRef.current = freshWorld();
     setIsPaused(false);
     let count = 3;
     setCountdown(count);
@@ -350,221 +545,206 @@ export default function SnakeShiftScreen() {
     }, 1000);
   }, [stopLoop, startGame]);
 
-  const goHome = useCallback(() => {
-    stopLoop();
-    router.replace('/menu');
-  }, [stopLoop]);
+  const goHome = useCallback(() => { stopLoop(); router.replace('/menu'); }, [stopLoop]);
 
   // ─── Render ──────────────────────────────────────────────────────────────
-  const eng        = engRef.current;
-  const translateX = SW / 2 - eng.camX;
-  const translateY = SH / 2 - eng.camY;
-  const isBoost    = eng.isBoost;
+  const w          = worldRef.current;
+  const p          = w.player;
+  const b          = w.bot;
+  const isBoost    = p.isBoost;
   const headGlow   = isBoost ? '#FFD700' : snakeColor;
-  const distanceM  = Math.floor(eng.distance);
+  const translateX = SW / 2 - w.camX;
+  const translateY = SH / 2 - w.camY;
 
-  // Viewport bounds for efficient culling of decorations
-  const vLeft   = eng.camX - SW / 2 - GRID_SPACING * 2;
-  const vTop    = eng.camY - SH / 2 - GRID_SPACING * 2;
-  const vRight  = eng.camX + SW / 2 + GRID_SPACING * 2;
-  const vBottom = eng.camY + SH / 2 + GRID_SPACING * 2;
+  // Viewport culling bounds
+  const vL = w.camX - SW / 2 - GRID_SPACING * 2;
+  const vT = w.camY - SH / 2 - GRID_SPACING * 2;
+  const vR = w.camX + SW / 2 + GRID_SPACING * 2;
+  const vB = w.camY + SH / 2 + GRID_SPACING * 2;
 
-  // Body segment positions sampled from path
-  const segStep  = Math.max(1, Math.round(SEG_GAP / Math.max(eng.speed, NORMAL_SPEED)));
-  const segments: Vec2[] = [];
-  for (let i = 0; i < NUM_SEGMENTS; i++) {
-    const idx = i === 0 ? 0 : i * segStep;
-    const pos = eng.path[Math.min(idx, eng.path.length - 1)];
-    if (pos) segments.push(pos);
-  }
+  // Body positions
+  const pSegs = getBodyPositions(p);
+  const bSegs = getBodyPositions(b);
 
-  // Viewport-culled dot grid (only render visible dots — ~50-70 per frame)
-  const gStartX = Math.max(0, Math.floor(vLeft  / GRID_SPACING)) * GRID_SPACING;
-  const gStartY = Math.max(0, Math.floor(vTop   / GRID_SPACING)) * GRID_SPACING;
+  // Dot grid (viewport-culled)
+  const gSX = Math.max(0, Math.floor(vL / GRID_SPACING)) * GRID_SPACING;
+  const gSY = Math.max(0, Math.floor(vT / GRID_SPACING)) * GRID_SPACING;
   const gridDots: Vec2[] = [];
-  for (let gx = gStartX; gx <= Math.min(ARENA_W, vRight);  gx += GRID_SPACING) {
-    for (let gy = gStartY; gy <= Math.min(ARENA_H, vBottom); gy += GRID_SPACING) {
+  for (let gx = gSX; gx <= Math.min(ARENA_W, vR); gx += GRID_SPACING)
+    for (let gy = gSY; gy <= Math.min(ARENA_H, vB); gy += GRID_SPACING)
       gridDots.push({ x: gx, y: gy });
-    }
-  }
 
-  // Viewport-culled light pools and zone rings
-  const visiblePools = LIGHT_POOLS.filter(
-    (p) => p.x + p.r > vLeft && p.x - p.r < vRight && p.y + p.r > vTop && p.y - p.r < vBottom,
-  );
-  const visibleRings = ZONE_RINGS.filter(
-    (r) => r.x + r.r > vLeft && r.x - r.r < vRight && r.y + r.r > vTop && r.y - r.r < vBottom,
-  );
+  // Decorations (viewport-culled)
+  const visPools = LIGHT_POOLS.filter(q => q.x+q.r>vL && q.x-q.r<vR && q.y+q.r>vT && q.y-q.r<vB);
+  const visRings = ZONE_RINGS.filter(r  => r.x+r.r>vL && r.x-r.r<vR && r.y+r.r>vT && r.y-r.r<vB);
+  const visShapes = w.shapes.filter(s   => s.x+SHAPE_R>vL && s.x-SHAPE_R<vR && s.y+SHAPE_R>vT && s.y-SHAPE_R<vB);
+
+  const isDead     = w.status === 'dead';
+  const isGameOver = w.status === 'gameover';
+  const playerWins = p.score > b.score;
+  const totalEarned = p.score + b.score; // bot's 1 + collected = dynamic
 
   return (
     <View style={styles.root}>
-      {/* Deep space background */}
-      <LinearGradient
-        colors={['#050512', '#06061A', '#050512']}
-        style={StyleSheet.absoluteFill}
-      />
+      {/* Background */}
+      <LinearGradient colors={['#050512','#06061A','#050512']} style={StyleSheet.absoluteFill} />
 
       {/* Boost screen-edge vignette */}
-      {isBoost && <View style={styles.boostVignette} pointerEvents="none" />}
+      {isBoost && <View style={[styles.boostVignette, { pointerEvents: 'none' }]} />}
 
-      {/* Full-screen gesture capture (behind arena) */}
+      {/* Full-screen gesture layer */}
       <View style={StyleSheet.absoluteFill} {...panResponder.panHandlers} />
 
       {/* ── Arena ── */}
-      <View
-        pointerEvents="none"
-        style={[styles.arena, { transform: [{ translateX }, { translateY }] }]}
-      >
-        {/* ── Ambient light pools ── */}
-        {visiblePools.map((pool, i) => (
-          <View
-            key={`lp${i}`}
-            style={{
-              position: 'absolute',
-              left:         pool.x - pool.r,
-              top:          pool.y - pool.r,
-              width:        pool.r * 2,
-              height:       pool.r * 2,
-              borderRadius: pool.r,
-              backgroundColor: pool.color,
-              opacity:      pool.opacity,
-            }}
-          />
+      <View style={[styles.arena, { transform: [{ translateX }, { translateY }], pointerEvents: 'none' }]}>
+
+        {/* Ambient light pools */}
+        {visPools.map((pool, i) => (
+          <View key={`lp${i}`} style={{
+            position:'absolute', left:pool.x-pool.r, top:pool.y-pool.r,
+            width:pool.r*2, height:pool.r*2, borderRadius:pool.r,
+            backgroundColor:pool.color, opacity:pool.opacity,
+          }} />
         ))}
 
-        {/* ── Zone rings (ground landmarks) ── */}
-        {visibleRings.map((ring, i) => (
-          <View
-            key={`zr${i}`}
-            style={{
-              position: 'absolute',
-              left:         ring.x - ring.r,
-              top:          ring.y - ring.r,
-              width:        ring.r * 2,
-              height:       ring.r * 2,
-              borderRadius: ring.r,
-              borderWidth:  1,
-              borderColor:  'rgba(94,92,230,0.09)',
-              backgroundColor: 'transparent',
-            }}
-          />
+        {/* Zone rings */}
+        {visRings.map((ring, i) => (
+          <View key={`zr${i}`} style={{
+            position:'absolute', left:ring.x-ring.r, top:ring.y-ring.r,
+            width:ring.r*2, height:ring.r*2, borderRadius:ring.r,
+            borderWidth:1, borderColor:'rgba(94,92,230,0.09)', backgroundColor:'transparent',
+          }} />
         ))}
 
-        {/* ── Dot grid ── */}
+        {/* Dot grid */}
         {gridDots.map((dot, i) => (
-          <View
-            key={`g${i}`}
-            style={{
-              position: 'absolute',
-              left:         dot.x - 1,
-              top:          dot.y - 1,
-              width:        2,
-              height:       2,
-              borderRadius: 1,
-              backgroundColor: 'rgba(94,92,230,0.16)',
-            }}
-          />
+          <View key={`g${i}`} style={{
+            position:'absolute', left:dot.x-1, top:dot.y-1,
+            width:2, height:2, borderRadius:1, backgroundColor:'rgba(94,92,230,0.16)',
+          }} />
         ))}
 
-        {/* ── Arena border — outer glow ── */}
+        {/* Arena border */}
         <View style={styles.arenaBorderOuter} />
-        {/* ── Arena border — crisp inner line ── */}
         <View style={styles.arenaBorderInner} />
+        <View style={[styles.corner,{top:20,left:20}]} />
+        <View style={[styles.corner,{top:20,right:20}]} />
+        <View style={[styles.corner,{bottom:20,left:20}]} />
+        <View style={[styles.corner,{bottom:20,right:20}]} />
 
-        {/* ── Corner accent marks ── */}
-        <View style={[styles.corner, { top: 20, left: 20 }]} />
-        <View style={[styles.corner, { top: 20, right: 20 }]} />
-        <View style={[styles.corner, { bottom: 20, left: 20 }]} />
-        <View style={[styles.corner, { bottom: 20, right: 20 }]} />
+        {/* ── Shape items on field ── */}
+        {visShapes.map(shape => (
+          <View key={shape.id} style={{
+            position:'absolute', left:shape.x-SHAPE_R, top:shape.y-SHAPE_R,
+            width:SHAPE_R*2, height:SHAPE_R*2, borderRadius:SHAPE_R,
+            backgroundColor:shape.color, alignItems:'center', justifyContent:'center',
+            borderWidth:2, borderColor:'rgba(255,255,255,0.30)',
+            boxShadow:`0 0 8px ${shape.color}`, elevation:6,
+          }}>
+            <Text style={{ fontSize:10, color:'#FFFFFF', fontWeight:'bold', lineHeight:12 }}>
+              {SHAPE_SYMBOLS[shape.shape]}
+            </Text>
+          </View>
+        ))}
 
-        {/* ── Boost trail (rendered below body so body draws on top) ── */}
-        {isBoost &&
-          Array.from({ length: TRAIL_SEGS }, (_, i) => {
-            const seg = segments[i + 1];
-            if (!seg) return null;
-            const r = BODY_R * (2.2 - i * 0.22);
-            return (
-              <View
-                key={`tr${i}`}
-                style={{
-                  position: 'absolute',
-                  left:         seg.x - r,
-                  top:          seg.y - r,
-                  width:        r * 2,
-                  height:       r * 2,
-                  borderRadius: r,
-                  backgroundColor: '#FFD700',
-                  opacity:      Math.max(0, 0.22 - i * 0.028),
-                }}
-              />
-            );
-          })}
+        {/* ═══════════════════════════════════════════════
+            BOT SNAKE
+        ═══════════════════════════════════════════════ */}
 
-        {/* ── Body segments — rendered tail-first so head is on top ── */}
-        {Array.from({ length: NUM_SEGMENTS - 1 }, (_, i) => {
-          // i=0 → tail (segIdx = N-1), i=N-2 → body1 nearest head (segIdx = 1)
-          const segIdx = NUM_SEGMENTS - 1 - i;
-          const seg    = segments[segIdx];
-          if (!seg) return null;
-          // progress: 0 = near head (segIdx=1), 1 = tail (segIdx=N-1)
-          const t       = (segIdx - 1) / (NUM_SEGMENTS - 2);
-          const alpha   = 0.92 - t * 0.60;
-          const r       = BODY_R * (1.0 - t * 0.30);
+        {/* Bot boost trail */}
+        {b.isBoost && bSegs.slice(1, TRAIL_SEGS + 1).map((seg, i) => {
+          const r = BODY_R * (2.0 - i * 0.20);
           return (
-            <View
-              key={`b${segIdx}`}
-              style={{
-                position: 'absolute',
-                left:         seg.x - r,
-                top:          seg.y - r,
-                width:        r * 2,
-                height:       r * 2,
-                borderRadius: r,
-                backgroundColor: snakeColor,
-                opacity:      isBoost ? alpha * 0.70 : alpha,
-              }}
-            />
+            <View key={`btr${i}`} style={{
+              position:'absolute', left:seg.x-r, top:seg.y-r, width:r*2, height:r*2,
+              borderRadius:r, backgroundColor:BOT_COLOR, opacity:Math.max(0, 0.18 - i*0.022),
+            }} />
           );
         })}
 
-        {/* ── Head ── */}
-        {segments[0] && (() => {
-          const h = segments[0];
+        {/* Bot body circles (tail → head) */}
+        {Array.from({ length: b.numSegs - 1 }, (_, i) => {
+          const si  = b.numSegs - 1 - i;
+          const seg = bSegs[si]; if (!seg) return null;
+          const t     = (si - 1) / Math.max(1, b.numSegs - 2);
+          const r     = BODY_R * (1 - t * 0.28);
+          const alpha = 0.88 - t * 0.55;
+          return (
+            <View key={`bb${si}`} style={{
+              position:'absolute', left:seg.x-r, top:seg.y-r, width:r*2, height:r*2,
+              borderRadius:r, backgroundColor:BOT_COLOR, opacity:b.isBoost ? alpha*0.70 : alpha,
+            }} />
+          );
+        })}
+
+        {/* Bot head */}
+        {bSegs[0] && (() => {
+          const h = bSegs[0];
           return (
             <>
-              {/* Outer glow halo */}
-              <View style={{
-                position: 'absolute',
-                left:         h.x - HEAD_R * 2.2,
-                top:          h.y - HEAD_R * 2.2,
-                width:        HEAD_R * 4.4,
-                height:       HEAD_R * 4.4,
-                borderRadius: HEAD_R * 2.2,
-                backgroundColor: headGlow,
-                opacity: isBoost ? 0.28 : 0.12,
-              }} />
-              {/* Mid glow */}
-              <View style={{
-                position: 'absolute',
-                left:         h.x - HEAD_R * 1.45,
-                top:          h.y - HEAD_R * 1.45,
-                width:        HEAD_R * 2.9,
-                height:       HEAD_R * 2.9,
-                borderRadius: HEAD_R * 1.45,
-                backgroundColor: headGlow,
-                opacity: isBoost ? 0.20 : 0.09,
-              }} />
-              {/* Head circle */}
-              <View style={[styles.head, {
-                left:            h.x - HEAD_R,
-                top:             h.y - HEAD_R,
-                width:           HEAD_R * 2,
-                height:          HEAD_R * 2,
-                borderRadius:    HEAD_R,
-                backgroundColor: headGlow,
-                shadowColor:     headGlow,
-                borderColor:     isBoost ? '#FFFFFF' : 'rgba(255,255,255,0.45)',
-              }]} />
+              <View style={{ position:'absolute', left:h.x-HEAD_R*2.0, top:h.y-HEAD_R*2.0, width:HEAD_R*4, height:HEAD_R*4, borderRadius:HEAD_R*2, backgroundColor:BOT_COLOR, opacity:b.isBoost?0.26:0.12 }} />
+              <View style={[styles.head,{left:h.x-HEAD_R,top:h.y-HEAD_R,width:HEAD_R*2,height:HEAD_R*2,borderRadius:HEAD_R,backgroundColor:BOT_COLOR,boxShadow:`0 0 14px ${BOT_COLOR}`,borderColor:'rgba(255,255,255,0.40)'}]} />
+            </>
+          );
+        })()}
+
+        {/* ═══════════════════════════════════════════════
+            PLAYER SNAKE
+        ═══════════════════════════════════════════════ */}
+
+        {/* Player boost trail */}
+        {isBoost && pSegs.slice(1, TRAIL_SEGS + 1).map((seg, i) => {
+          const r = BODY_R * (2.2 - i * 0.22);
+          return (
+            <View key={`ptr${i}`} style={{
+              position:'absolute', left:seg.x-r, top:seg.y-r, width:r*2, height:r*2,
+              borderRadius:r, backgroundColor:'#FFD700', opacity:Math.max(0, 0.22 - i*0.028),
+            }} />
+          );
+        })}
+
+        {/* Player body circles (tail → head) */}
+        {Array.from({ length: p.numSegs - 1 }, (_, i) => {
+          const si  = p.numSegs - 1 - i;
+          const seg = pSegs[si]; if (!seg) return null;
+          const t     = (si - 1) / Math.max(1, p.numSegs - 2);
+          const r     = BODY_R * (1 - t * 0.30);
+          const alpha = 0.92 - t * 0.60;
+          return (
+            <View key={`pb${si}`} style={{
+              position:'absolute', left:seg.x-r, top:seg.y-r, width:r*2, height:r*2,
+              borderRadius:r, backgroundColor:snakeColor, opacity:isBoost ? alpha*0.70 : alpha,
+            }} />
+          );
+        })}
+
+        {/* Player body badges (shape type + count) — rendered separately at full opacity */}
+        {p.collectedSegs.map((badge, bi) => {
+          const si  = bi + 1; // badge[0] → body segment 1 (near head)
+          const seg = pSegs[si]; if (!seg) return null;
+          const t = (si - 1) / Math.max(1, p.numSegs - 2);
+          const r = BODY_R * (1 - t * 0.30);
+          if (r < 7) return null;
+          return (
+            <View key={`pbadge${bi}`} style={{
+              position:'absolute', left:seg.x-r, top:seg.y-r,
+              width:r*2, height:r*2, alignItems:'center', justifyContent:'center',
+            }}>
+              <Text style={{ fontSize:Math.max(6, r * 0.62), color:'#FFFFFF', fontWeight:'bold', lineHeight:r*1.1, textAlign:'center' }}>
+                {SHAPE_SYMBOLS[badge.shape]}{badge.count > 1 ? `${badge.count}` : ''}
+              </Text>
+            </View>
+          );
+        })}
+
+        {/* Player head */}
+        {pSegs[0] && (() => {
+          const h = pSegs[0];
+          return (
+            <>
+              <View style={{ position:'absolute', left:h.x-HEAD_R*2.2, top:h.y-HEAD_R*2.2, width:HEAD_R*4.4, height:HEAD_R*4.4, borderRadius:HEAD_R*2.2, backgroundColor:headGlow, opacity:isBoost?0.28:0.12 }} />
+              <View style={{ position:'absolute', left:h.x-HEAD_R*1.45, top:h.y-HEAD_R*1.45, width:HEAD_R*2.9, height:HEAD_R*2.9, borderRadius:HEAD_R*1.45, backgroundColor:headGlow, opacity:isBoost?0.20:0.09 }} />
+              <View style={[styles.head,{left:h.x-HEAD_R,top:h.y-HEAD_R,width:HEAD_R*2,height:HEAD_R*2,borderRadius:HEAD_R,backgroundColor:headGlow,boxShadow:`0 0 16px ${headGlow}`,borderColor:isBoost?'#FFFFFF':'rgba(255,255,255,0.45)'}]} />
             </>
           );
         })()}
@@ -572,56 +752,65 @@ export default function SnakeShiftScreen() {
 
       {/* ── HUD ── */}
       <View style={[styles.hud, { paddingTop: insets.top + 6 }]}>
-        <TouchableOpacity
-          style={styles.hudBtn}
-          onPress={togglePause}
-          hitSlop={{ top: 10, left: 10, right: 10, bottom: 10 }}
-        >
+        <TouchableOpacity style={styles.hudBtn} onPress={togglePause}
+          hitSlop={{ top:10, left:10, right:10, bottom:10 }}>
           <Ionicons name={isPaused ? 'play' : 'pause'} size={16} color="rgba(255,255,255,0.55)" />
         </TouchableOpacity>
 
         <View style={styles.hudCenter}>
           <Text style={styles.modeLabel}>SNAKE SHIFT</Text>
-          {eng.status !== 'countdown' && (
-            <Text style={styles.distText}>{distanceM}m</Text>
+          {w.status !== 'countdown' && (
+            <View style={styles.scoreRow}>
+              <View style={styles.scoreBox}>
+                <Text style={styles.scoreLabel}>YOU</Text>
+                <Text style={[styles.scoreNum, { color: snakeColor }]}>{p.score}</Text>
+              </View>
+              <Text style={styles.scoreDivider}>:</Text>
+              <View style={styles.scoreBox}>
+                <Text style={styles.scoreLabel}>BOT</Text>
+                <Text style={[styles.scoreNum, { color: BOT_COLOR }]}>{b.score}</Text>
+              </View>
+            </View>
           )}
         </View>
 
-        <TouchableOpacity
-          style={styles.hudBtn}
-          onPress={goHome}
-          hitSlop={{ top: 10, left: 10, right: 10, bottom: 10 }}
-        >
+        <TouchableOpacity style={styles.hudBtn} onPress={goHome}
+          hitSlop={{ top:10, left:10, right:10, bottom:10 }}>
           <Ionicons name="home-outline" size={16} color="rgba(255,255,255,0.55)" />
         </TouchableOpacity>
       </View>
 
-      {/* ── Boost badge ── */}
+      {/* Boost badge */}
       {isBoost && (
         <View style={[styles.boostBadge, { bottom: insets.bottom + 52 }]}>
           <Text style={styles.boostText}>⚡ BOOST</Text>
         </View>
       )}
 
-      {/* ── Swipe hint (first 4 m) ── */}
-      {eng.status === 'playing' && distanceM < 4 && !isBoost && (
+      {/* Hint */}
+      {w.status === 'playing' && p.score === 0 && b.score <= INITIAL_BOT_SCORE && !isBoost && (
         <View style={[styles.hintWrap, { bottom: insets.bottom + 52 }]}>
-          <Text style={styles.hintText}>SWIPE TO TURN  ·  HOLD FOR BOOST</Text>
+          <Text style={styles.hintText}>SWIPE TO STEER  ·  HOLD FOR BOOST  ·  COLLECT SHAPES</Text>
         </View>
       )}
 
-      {/* ── Countdown overlay ── */}
+      {/* Countdown */}
       {countdown > 0 && (
-        <View style={styles.overlay} pointerEvents="none">
+        <View style={[styles.overlay, { pointerEvents: 'none' }]}>
           <Text style={styles.countdownNum}>{countdown}</Text>
           <Text style={styles.countdownSub}>GET READY</Text>
         </View>
       )}
 
-      {/* ── Pause overlay ── */}
+      {/* Pause overlay */}
       {isPaused && (
         <View style={[StyleSheet.absoluteFill, styles.dimOverlay]}>
           <Text style={styles.overlayTitle}>PAUSED</Text>
+          <View style={styles.midScores}>
+            <Text style={[styles.midScore, { color: snakeColor }]}>YOU  {p.score}</Text>
+            <Text style={styles.midScoreSep}>·</Text>
+            <Text style={[styles.midScore, { color: BOT_COLOR }]}>BOT  {b.score}</Text>
+          </View>
           <TouchableOpacity style={styles.primaryBtn} onPress={togglePause}>
             <Ionicons name="play" size={20} color="#FFFFFF" />
             <Text style={styles.primaryBtnText}>RESUME</Text>
@@ -633,14 +822,52 @@ export default function SnakeShiftScreen() {
         </View>
       )}
 
-      {/* ── Dead overlay ── */}
-      {eng.status === 'dead' && (
+      {/* Wall-death overlay */}
+      {isDead && (
         <View style={[StyleSheet.absoluteFill, styles.dimOverlay]}>
-          <Text style={[styles.overlayTitle, styles.deadTitle]}>GAME OVER</Text>
-          <Text style={styles.deadSub}>{distanceM} m travelled</Text>
+          <Text style={[styles.overlayTitle, styles.deadTitle]}>CRASHED!</Text>
+          <Text style={styles.deadSub}>You hit the arena wall</Text>
+          <View style={styles.finalScoreRow}>
+            <View style={styles.finalScoreBox}>
+              <Text style={styles.finalScoreLabel}>YOU</Text>
+              <Text style={[styles.finalScoreNum, { color: snakeColor }]}>{p.score}</Text>
+            </View>
+            <View style={styles.finalScoreBox}>
+              <Text style={styles.finalScoreLabel}>BOT</Text>
+              <Text style={[styles.finalScoreNum, { color: BOT_COLOR }]}>{b.score}</Text>
+            </View>
+          </View>
           <TouchableOpacity style={styles.primaryBtn} onPress={restart}>
             <Ionicons name="refresh" size={20} color="#FFFFFF" />
             <Text style={styles.primaryBtnText}>TRY AGAIN</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.secondaryBtn} onPress={goHome}>
+            <Ionicons name="home-outline" size={18} color="#FFFFFF" />
+            <Text style={styles.secondaryBtnText}>MAIN MENU</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+
+      {/* Match-complete overlay */}
+      {isGameOver && (
+        <View style={[StyleSheet.absoluteFill, styles.dimOverlay]}>
+          <Text style={styles.overlayTitle}>
+            {playerWins ? 'YOU WIN!' : p.score === b.score ? 'DRAW!' : 'BOT WINS!'}
+          </Text>
+          <View style={styles.finalScoreRow}>
+            <View style={styles.finalScoreBox}>
+              <Text style={styles.finalScoreLabel}>YOU</Text>
+              <Text style={[styles.finalScoreNum, { color: snakeColor }]}>{p.score}</Text>
+            </View>
+            <View style={styles.finalScoreBox}>
+              <Text style={styles.finalScoreLabel}>BOT</Text>
+              <Text style={[styles.finalScoreNum, { color: BOT_COLOR }]}>{b.score}</Text>
+            </View>
+          </View>
+          <Text style={styles.totalLabel}>Total collected: {totalEarned} / 49</Text>
+          <TouchableOpacity style={styles.primaryBtn} onPress={restart}>
+            <Ionicons name="refresh" size={20} color="#FFFFFF" />
+            <Text style={styles.primaryBtnText}>PLAY AGAIN</Text>
           </TouchableOpacity>
           <TouchableOpacity style={styles.secondaryBtn} onPress={goHome}>
             <Ionicons name="home-outline" size={18} color="#FFFFFF" />
@@ -652,211 +879,65 @@ export default function SnakeShiftScreen() {
   );
 }
 
-// ─── Styles ─────────────────────────────────────────────────────────────────
+// ─── Styles ──────────────────────────────────────────────────────────────────
 const styles = StyleSheet.create({
-  root: {
-    flex: 1,
-    backgroundColor: '#050512',
-    overflow: 'hidden',
-  },
+  root: { flex:1, backgroundColor:'#050512', overflow:'hidden' },
 
-  // ── Arena ──
-  arena: {
-    position: 'absolute',
-    width:  ARENA_W,
-    height: ARENA_H,
-    left: 0,
-    top:  0,
-    backgroundColor: '#06061C',
-  },
-  arenaBorderOuter: {
-    position: 'absolute',
-    inset:       0,
-    borderWidth: 8,
-    borderColor: 'rgba(94,92,230,0.06)',
-    borderRadius: 2,
-  },
-  arenaBorderInner: {
-    position: 'absolute',
-    inset:       5,
-    borderWidth: 1.5,
-    borderColor: 'rgba(94,92,230,0.22)',
-    borderRadius: 2,
-  },
-  corner: {
-    position:    'absolute',
-    width:       22,
-    height:      22,
-    borderWidth: 2.5,
-    borderColor: 'rgba(94,92,230,0.50)',
-    borderRadius: 4,
-  },
+  // Arena
+  arena: { position:'absolute', width:ARENA_W, height:ARENA_H, left:0, top:0, backgroundColor:'#06061C' },
+  arenaBorderOuter: { position:'absolute', inset:0, borderWidth:8, borderColor:'rgba(94,92,230,0.06)', borderRadius:2 },
+  arenaBorderInner: { position:'absolute', inset:5, borderWidth:1.5, borderColor:'rgba(94,92,230,0.22)', borderRadius:2 },
+  corner: { position:'absolute', width:22, height:22, borderWidth:2.5, borderColor:'rgba(94,92,230,0.50)', borderRadius:4 },
 
-  // ── Head ──
-  head: {
-    position:    'absolute',
-    borderWidth: 2,
-    shadowOffset:  { width: 0, height: 0 },
-    shadowOpacity: 1,
-    shadowRadius:  16,
-    elevation:     16,
-  },
+  // Head
+  head: { position:'absolute', borderWidth:2, elevation:16 },
 
-  // ── HUD ──
-  hud: {
-    position: 'absolute',
-    top: 0, left: 0, right: 0,
-    flexDirection:  'row',
-    alignItems:     'center',
-    paddingHorizontal: 16,
-    paddingBottom:  10,
-    zIndex: 20,
-  },
-  hudBtn: {
-    width:           36,
-    height:          36,
-    borderRadius:    10,
-    backgroundColor: 'rgba(255,255,255,0.07)',
-    alignItems:      'center',
-    justifyContent:  'center',
-    borderWidth:     1,
-    borderColor:     'rgba(255,255,255,0.08)',
-  },
-  hudCenter: {
-    flex:       1,
-    alignItems: 'center',
-  },
-  modeLabel: {
-    fontSize:    10,
-    fontFamily:  'Inter_700Bold',
-    color:       '#5E5CE6',
-    letterSpacing: 3,
-  },
-  distText: {
-    fontSize:   26,
-    fontFamily: 'Inter_700Bold',
-    color:      '#FFFFFF',
-    marginTop:  2,
-  },
+  // HUD
+  hud: { position:'absolute', top:0, left:0, right:0, flexDirection:'row', alignItems:'center', paddingHorizontal:16, paddingBottom:10, zIndex:20 },
+  hudBtn: { width:36, height:36, borderRadius:10, backgroundColor:'rgba(255,255,255,0.07)', alignItems:'center', justifyContent:'center', borderWidth:1, borderColor:'rgba(255,255,255,0.08)' },
+  hudCenter: { flex:1, alignItems:'center' },
+  modeLabel: { fontSize:10, fontFamily:'Inter_700Bold', color:'#5E5CE6', letterSpacing:3 },
 
-  // ── Boost vignette (screen-edge glow when boosting) ──
-  boostVignette: {
-    ...StyleSheet.absoluteFillObject,
-    borderWidth: 18,
-    borderColor: 'rgba(255,215,0,0.12)',
-    borderRadius: 0,
-    zIndex: 5,
-  },
+  // Score display
+  scoreRow: { flexDirection:'row', alignItems:'center', gap:10, marginTop:2 },
+  scoreBox: { alignItems:'center' },
+  scoreLabel: { fontSize:9, fontFamily:'Inter_500Medium', color:'rgba(255,255,255,0.45)', letterSpacing:1 },
+  scoreNum: { fontSize:22, fontFamily:'Inter_700Bold', lineHeight:24 },
+  scoreDivider: { fontSize:18, color:'rgba(255,255,255,0.25)', fontFamily:'Inter_700Bold' },
 
-  // ── Boost badge ──
-  boostBadge: {
-    position:        'absolute',
-    alignSelf:       'center',
-    backgroundColor: 'rgba(255,215,0,0.10)',
-    borderRadius:    24,
-    paddingHorizontal: 22,
-    paddingVertical: 8,
-    borderWidth:     1,
-    borderColor:     'rgba(255,215,0,0.32)',
-    zIndex: 20,
-  },
-  boostText: {
-    fontSize:   13,
-    fontFamily: 'Inter_700Bold',
-    color:      '#FFD700',
-    letterSpacing: 2,
-  },
+  // Boost
+  boostVignette: { ...StyleSheet.absoluteFillObject, borderWidth:18, borderColor:'rgba(255,215,0,0.12)', zIndex:5 },
+  boostBadge: { position:'absolute', alignSelf:'center', backgroundColor:'rgba(255,215,0,0.10)', borderRadius:24, paddingHorizontal:22, paddingVertical:8, borderWidth:1, borderColor:'rgba(255,215,0,0.32)', zIndex:20 },
+  boostText: { fontSize:13, fontFamily:'Inter_700Bold', color:'#FFD700', letterSpacing:2 },
 
-  // ── Hint ──
-  hintWrap: {
-    position:  'absolute',
-    alignSelf: 'center',
-    zIndex:    20,
-  },
-  hintText: {
-    fontSize:   10,
-    fontFamily: 'Inter_500Medium',
-    color:      'rgba(255,255,255,0.25)',
-    letterSpacing: 1.5,
-  },
+  // Hint
+  hintWrap: { position:'absolute', alignSelf:'center', zIndex:20 },
+  hintText: { fontSize:9, fontFamily:'Inter_500Medium', color:'rgba(255,255,255,0.22)', letterSpacing:1.4 },
 
-  // ── Overlays ──
-  overlay: {
-    ...StyleSheet.absoluteFillObject,
-    alignItems:      'center',
-    justifyContent:  'center',
-    backgroundColor: 'rgba(5,5,18,0.72)',
-    zIndex: 30,
-  },
-  dimOverlay: {
-    backgroundColor: 'rgba(5,5,18,0.92)',
-    alignItems:      'center',
-    justifyContent:  'center',
-    gap:    14,
-    zIndex: 50,
-  },
-  countdownNum: {
-    fontSize:   96,
-    fontFamily: 'Inter_700Bold',
-    color:      '#FFFFFF',
-    textShadowColor:  '#5E5CE6',
-    textShadowOffset: { width: 0, height: 0 },
-    textShadowRadius: 32,
-  },
-  countdownSub: {
-    fontSize:   14,
-    fontFamily: 'Inter_500Medium',
-    color:      '#5555AA',
-    letterSpacing: 4,
-    marginTop:  8,
-  },
-  overlayTitle: {
-    fontSize:   34,
-    fontFamily: 'Inter_700Bold',
-    color:      '#FFFFFF',
-    letterSpacing: 5,
-    marginBottom: 6,
-  },
-  deadTitle: {
-    color:        '#FF2D78',
-    letterSpacing: 3,
-  },
-  deadSub: {
-    fontSize:   16,
-    fontFamily: 'Inter_400Regular',
-    color:      'rgba(255,255,255,0.5)',
-    marginBottom: 6,
-  },
-  primaryBtn: {
-    flexDirection:   'row',
-    alignItems:      'center',
-    gap:             10,
-    backgroundColor: '#5E5CE6',
-    borderRadius:    16,
-    paddingHorizontal: 36,
-    paddingVertical: 14,
-  },
-  primaryBtnText: {
-    fontSize:   16,
-    fontFamily: 'Inter_700Bold',
-    color:      '#FFFFFF',
-    letterSpacing: 1,
-  },
-  secondaryBtn: {
-    flexDirection:   'row',
-    alignItems:      'center',
-    gap:             8,
-    backgroundColor: 'rgba(255,255,255,0.08)',
-    borderRadius:    16,
-    paddingHorizontal: 36,
-    paddingVertical: 14,
-    borderWidth:     1,
-    borderColor:     'rgba(255,255,255,0.12)',
-  },
-  secondaryBtnText: {
-    fontSize:   15,
-    fontFamily: 'Inter_600SemiBold',
-    color:      '#FFFFFF',
-    letterSpacing: 0.5,
-  },
+  // Overlays
+  overlay: { ...StyleSheet.absoluteFillObject, alignItems:'center', justifyContent:'center', backgroundColor:'rgba(5,5,18,0.72)', zIndex:30 },
+  dimOverlay: { backgroundColor:'rgba(5,5,18,0.93)', alignItems:'center', justifyContent:'center', gap:14, zIndex:50 },
+  countdownNum: { fontSize:96, fontFamily:'Inter_700Bold', color:'#FFFFFF', textShadowColor:'#5E5CE6', textShadowOffset:{width:0,height:0}, textShadowRadius:32 },
+  countdownSub: { fontSize:14, fontFamily:'Inter_500Medium', color:'#5555AA', letterSpacing:4, marginTop:8 },
+  overlayTitle: { fontSize:32, fontFamily:'Inter_700Bold', color:'#FFFFFF', letterSpacing:4, marginBottom:4 },
+  deadTitle: { color:'#FF2D78' },
+  deadSub: { fontSize:14, fontFamily:'Inter_400Regular', color:'rgba(255,255,255,0.45)', marginBottom:4 },
+  totalLabel: { fontSize:12, fontFamily:'Inter_500Medium', color:'rgba(255,255,255,0.40)', letterSpacing:1, marginBottom:4 },
+
+  // Mid-game scores (pause)
+  midScores: { flexDirection:'row', alignItems:'center', gap:16, marginBottom:6 },
+  midScore:  { fontSize:20, fontFamily:'Inter_700Bold' },
+  midScoreSep: { fontSize:16, color:'rgba(255,255,255,0.30)', fontFamily:'Inter_700Bold' },
+
+  // Final scores
+  finalScoreRow: { flexDirection:'row', gap:32, marginVertical:8 },
+  finalScoreBox: { alignItems:'center', gap:4 },
+  finalScoreLabel: { fontSize:11, fontFamily:'Inter_500Medium', color:'rgba(255,255,255,0.45)', letterSpacing:2 },
+  finalScoreNum:   { fontSize:48, fontFamily:'Inter_700Bold' },
+
+  // Buttons
+  primaryBtn: { flexDirection:'row', alignItems:'center', gap:10, backgroundColor:'#5E5CE6', borderRadius:16, paddingHorizontal:36, paddingVertical:14 },
+  primaryBtnText: { fontSize:16, fontFamily:'Inter_700Bold', color:'#FFFFFF', letterSpacing:1 },
+  secondaryBtn: { flexDirection:'row', alignItems:'center', gap:8, backgroundColor:'rgba(255,255,255,0.08)', borderRadius:16, paddingHorizontal:36, paddingVertical:14, borderWidth:1, borderColor:'rgba(255,255,255,0.12)' },
+  secondaryBtnText: { fontSize:15, fontFamily:'Inter_600SemiBold', color:'#FFFFFF', letterSpacing:0.5 },
 });
