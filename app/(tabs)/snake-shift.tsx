@@ -67,10 +67,12 @@ const COLLISION_DIST     = HEAD_R + BODY_R + 4;  // ~30 px
 const BOT_START_X        = 2680;
 const BOT_START_Y        = 2680;
 const BOT_INIT_ANGLE     = -(Math.PI * 0.75);  // heading up-left
-const BOT_AI_RETICK      = 45;
-const BOT_BOOST_DURATION = 100;
-const BOT_BOOST_CHANCE   = BOT_BOOST_DURATION * 0.004; // per AI tick
-const BOT_WALL_MARGIN    = 260;
+const BOT_AI_RETICK           = 45;
+const BOT_BOOST_DURATION_MIN  = 120;  // game ticks (~2 s at 60 fps)
+const BOT_BOOST_DURATION_MAX  = 180;  // game ticks (~3 s at 60 fps)
+const BOT_BOOST_COOLDOWN_MIN  = 600;  // game ticks (~10 s)
+const BOT_BOOST_COOLDOWN_MAX  = 720;  // game ticks (~12 s)
+const BOT_WALL_MARGIN         = 260;
 const BOT_COLOR          = '#FF375F';
 
 // ─── Shape visuals ───────────────────────────────────────────────────────────
@@ -107,8 +109,9 @@ interface SnakeCore {
 }
 
 interface BotExtra {
-  aiTimer:    number;  // ticks until next AI decision
-  boostTimer: number;  // remaining ticks of current boost
+  aiTimer:       number;  // ticks until next AI decision
+  boostTimer:    number;  // remaining ticks of current boost
+  boostCooldown: number;  // ticks to wait before next boost is allowed
 }
 
 interface ShapeItem {
@@ -225,19 +228,28 @@ function runBotAI(world: World): void {
   // ── Wall avoidance (every tick, highest priority) ──
   botWallAvoid(bot);
 
+  // ── Boost management (every game tick — correct timing) ──
+  if (bot.boostTimer > 0) {
+    bot.boostTimer--;
+    bot.isBoost = bot.boostTimer > 0;
+    if (bot.boostTimer === 0) {
+      // Boost just ended → arm the cooldown before next boost
+      bot.boostCooldown = BOT_BOOST_COOLDOWN_MIN +
+        Math.floor(Math.random() * (BOT_BOOST_COOLDOWN_MAX - BOT_BOOST_COOLDOWN_MIN));
+    }
+  } else if (bot.boostCooldown > 0) {
+    bot.boostCooldown--;
+  } else {
+    // Cooldown expired → activate a short burst
+    bot.boostTimer = BOT_BOOST_DURATION_MIN +
+      Math.floor(Math.random() * (BOT_BOOST_DURATION_MAX - BOT_BOOST_DURATION_MIN));
+    bot.isBoost = true;
+  }
+
   // ── AI decision (every BOT_AI_RETICK ticks) ──
   bot.aiTimer--;
   if (bot.aiTimer > 0) return;
   bot.aiTimer = BOT_AI_RETICK + Math.floor(Math.random() * 25);
-
-  // Boost management
-  if (bot.boostTimer > 0) {
-    bot.boostTimer--;
-    bot.isBoost = bot.boostTimer > 0;
-  } else if (Math.random() < BOT_BOOST_CHANCE) {
-    bot.boostTimer = BOT_BOOST_DURATION;
-    bot.isBoost    = true;
-  }
 
   // Choose target based on score gap
   const scoreDiff = bot.score - player.score;
@@ -287,6 +299,7 @@ function freshWorld(): World {
       collectedSegs: [],
       aiTimer:       BOT_AI_RETICK,
       boostTimer:    0,
+      boostCooldown: 300,  // 5 s head-start before the first bot boost
     },
     shapes:        makeInitialShapes(),
     shapesSpawned: SHAPES_ON_FIELD,
