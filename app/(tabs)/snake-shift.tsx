@@ -40,16 +40,16 @@ const MAX_SEGS       = BASE_SEGS + 5 * SEGS_PER_TYPE; // 5 shape types max
 const TRAIL_SEGS     = 7;
 
 // ─── Speed ───────────────────────────────────────────────────────────────────
-const NORMAL_SPEED = 3.8;
-const BOOST_SPEED  = 11.4;  // exactly 3×
-const SPEED_LERP   = 0.12;
+const NORMAL_SPEED = 2.5;   // ~34 % slower than before — relaxed, controllable
+const BOOST_SPEED  = 7.5;   // exactly 3×, hold-only
+const SPEED_LERP   = 0.20;  // snappier return to normal speed on release
 
 // ─── Steering ────────────────────────────────────────────────────────────────
-const MAX_TURN_RATE = 0.22;  // radians / tick
+const MAX_TURN_RATE = 0.13;  // radians / tick — smooth arcs, can't spin in one gesture
 
 // ─── Camera ──────────────────────────────────────────────────────────────────
-const CAM_LERP  = 0.10;
-const CAM_AHEAD = 72;
+const CAM_LERP  = 0.07;   // gentle, no shake
+const CAM_AHEAD = 48;     // moderate look-ahead keeps snake near centre
 
 // ─── Grid ────────────────────────────────────────────────────────────────────
 const GRID_SPACING = 100;
@@ -136,9 +136,6 @@ function angleDiff(from: number, to: number): number {
   while (d >  Math.PI) d -= 2 * Math.PI;
   while (d < -Math.PI) d += 2 * Math.PI;
   return d;
-}
-function swipeToAngle(dx: number, dy: number): number {
-  return Math.round(Math.atan2(dy, dx) / (Math.PI / 2)) * (Math.PI / 2);
 }
 function isReversal(cur: number, req: number): boolean {
   return Math.abs(angleDiff(cur, req)) > Math.PI * 0.75;
@@ -336,7 +333,7 @@ export default function SnakeShiftScreen() {
   const gameLoopRef   = useRef<ReturnType<typeof setInterval> | null>(null);
   const countdownRef  = useRef<ReturnType<typeof setInterval> | null>(null);
   const isPressingRef = useRef(false);
-  const swipingRef    = useRef(false);
+  const isSteering    = useRef(false);   // true once finger has moved enough to steer
   const holdTimerRef  = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const forceRender = useCallback(() => setTick(t => t + 1), []);
@@ -451,41 +448,49 @@ export default function SnakeShiftScreen() {
   }, []);
 
   // ─── Pan responder ───────────────────────────────────────────────────────
+  // Worms-Zone-style: continuous angle from drag direction; boost = hold still.
   const panResponder = React.useMemo(() => PanResponder.create({
     onStartShouldSetPanResponder: () => worldRef.current.status === 'playing',
     onMoveShouldSetPanResponder:  () => worldRef.current.status === 'playing',
 
     onPanResponderGrant: () => {
       isPressingRef.current = true;
-      swipingRef.current    = false;
+      isSteering.current    = false;
       if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
-      // Boost after 180 ms of stillness
+      // Finger held still → activate boost after 100 ms
       holdTimerRef.current = setTimeout(() => {
-        if (!swipingRef.current && isPressingRef.current) {
+        if (!isSteering.current && isPressingRef.current) {
           worldRef.current.player.isBoost = true;
           forceRender();
         }
-      }, 180);
+      }, 100);
     },
 
     onPanResponderMove: (_, gs) => {
-      // Instant turn as soon as finger moves — never wait for release
-      if (!swipingRef.current && (Math.abs(gs.dx) > 8 || Math.abs(gs.dy) > 8)) {
-        swipingRef.current = true;
-        if (holdTimerRef.current) { clearTimeout(holdTimerRef.current); holdTimerRef.current = null; }
-        worldRef.current.player.isBoost = false;
-        steer(swipeToAngle(gs.dx, gs.dy));
+      const dist = Math.sqrt(gs.dx * gs.dx + gs.dy * gs.dy);
+      if (dist > 10) {
+        // Cancel boost timer once finger has moved
+        if (!isSteering.current) {
+          isSteering.current = true;
+          if (holdTimerRef.current) { clearTimeout(holdTimerRef.current); holdTimerRef.current = null; }
+          worldRef.current.player.isBoost = false;
+        }
+        // Continuous raw angle — no 90° snapping → smooth Worms-like arcs
+        steer(Math.atan2(gs.dy, gs.dx));
       }
     },
 
     onPanResponderRelease: () => {
       isPressingRef.current = false;
+      isSteering.current    = false;
+      // Immediately drop boost the moment finger lifts
       worldRef.current.player.isBoost = false;
       if (holdTimerRef.current) { clearTimeout(holdTimerRef.current); holdTimerRef.current = null; }
     },
 
     onPanResponderTerminate: () => {
       isPressingRef.current = false;
+      isSteering.current    = false;
       worldRef.current.player.isBoost = false;
       if (holdTimerRef.current) { clearTimeout(holdTimerRef.current); holdTimerRef.current = null; }
     },
